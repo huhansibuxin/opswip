@@ -2,6 +2,15 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>icon</key>
+		<string>icon.png</string>
+		<key>label</key>
+		<string>TrollGestureKiller</string>
+	</dict>
 	<key>items</key>
 	<array>
 		<dict>
@@ -41,5 +50,7 @@
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
 	</array>
+	<key>title</key>
+	<string>TrollGestureKiller</string>
 </dict>
 </plist>

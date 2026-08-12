@@ -63,7 +63,7 @@ def write_png(path, size, bg_top, bg_bottom, ring_color=(255,255,255)):
         f.write(png)
     print("wrote", path, size, "bytes=", len(png))
 
-out = r"D:\woekbude\trollopen\TrollGestureKiller\layout\Library\PreferenceBundles\TrollGestureKillerPrefs.bundle"
+out = r"D:\woekbude\trollopen\TrollGestureKiller\layout\Library\PreferenceLoader\Preferences\TrollGestureKiller"
 os.makedirs(out, exist_ok=True)
 bg_top=(255,149,0); bg_bottom=(255,59,48)  # 橙->红 渐变, 呼应 Troll 主题
 # 标准设置入口图标尺寸: @1x=29, @2x=58, @3x=87 (之前 60/120/180 是 2 倍过大, 导致 iOS 按 @1x 自然尺寸溢出显示)
