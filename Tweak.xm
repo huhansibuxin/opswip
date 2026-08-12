@@ -8,13 +8,20 @@ static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disabled = NO;
 
-// 判断某个对象是不是 TrollOpen 的视图/类（类名链里含 TOJB / Troll / TrollOpen）
-static BOOL classChainIsTroll(id obj) {
-    Class c = object_getClass(obj);
-    while (c) {
-        const char *name = class_getName(c);
-        if (name && (strstr(name, "TOJB") || strstr(name, "Troll"))) return YES;
-        c = class_getSuperclass(c);
+// 判断某个 view 是否属于 TrollOpen（自身类名链含 TOJB/Troll，
+// 或向上遍历 superview 链，任意一层祖先是 TrollOpen 视图也算）。
+static BOOL viewBelongsToTroll(UIView *view) {
+    UIView *v = view;
+    int depth = 0;
+    while (v && depth < 12) {
+        Class c = object_getClass(v);
+        while (c) {
+            const char *name = class_getName(c);
+            if (name && (strstr(name, "TOJB") || strstr(name, "Troll"))) return YES;
+            c = class_getSuperclass(c);
+        }
+        v = v.superview;
+        depth++;
     }
     return NO;
 }
@@ -63,7 +70,7 @@ static void reloadSettings() {
  */
 %hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    if (g_disabled && classChainIsTroll(self) &&
+    if (g_disabled && viewBelongsToTroll(self) &&
         ([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
          [gr isKindOfClass:[UISwipeGestureRecognizer class]])) {
         return;
