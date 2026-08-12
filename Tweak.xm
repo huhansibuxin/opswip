@@ -2,11 +2,13 @@
 #include <substrate.h>
 #import <objc/runtime.h>
 
-// 开关 key 与 domain（与 PreferenceBundle 里的 Root.plist 保持一致）
-static NSString *const kDisableKey = @"disableFloatingSwipe";
+// 两个独立开关（与 PreferenceBundle 的 Root.plist 保持一致）
+static NSString *const kDragKey  = @"disableFloatingSwipe"; // 禁用窗口拖动
+static NSString *const kTapKey   = @"disableFloatingTap";   // 禁用窗口点按
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
-static BOOL g_disabled = NO;
+static BOOL g_disableDrag = NO;
+static BOOL g_disableTap  = NO;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -35,8 +37,7 @@ static BOOL gestureTargetsTroll(UIGestureRecognizer *gr) {
 }
 
 // 视图是否处在“系统手势层”（UISystemGestureView / _UISystemGestureWindow）。
-// 关键：TrollOpen 的“边缘唤出”手势 TOJBClass041 就挂在这里，必须放过后，
-// 否则会把“滑动唤出小窗”也一起禁掉。
+// TrollOpen 的“边缘唤出”手势 TOJBClass041 就挂在这里，必须放过后。
 static BOOL isSystemGestureView(UIView *v) {
     if (!v) return NO;
     const char *n = class_getName(object_getClass(v));
@@ -49,11 +50,7 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
-// 是否“要被禁掉的 TrollOpen 浮窗拖动手势”：
-//   是 UIPan（含子类，不含 tap/longpress/swipe）
-//   + target 回调是 TOJB 类
-//   + 视图不在系统手势层（放过后唤出）
-// 这样只禁“拖动浮窗”，保留“边缘唤出”“关闭按钮点按”“窗口内滚动”。
+// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     if (!gestureTargetsTroll(gr)) return NO;
@@ -61,16 +58,26 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     return YES;
 }
 
-static void disableMatchingPansInView(UIView *view) {
+// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层
+static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
+    if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
+    if (!gestureTargetsTroll(gr)) return NO;
+    if (isSystemGestureView(view)) return NO;
+    return YES;
+}
+
+static void disableMatchingInView(UIView *view) {
     if (!view) return;
     if (!g_managedGestures) g_managedGestures = [NSHashTable weakObjectsHashTable];
     for (UIGestureRecognizer *gr in view.gestureRecognizers) {
-        if (isTrollMovePanToBlock(gr, view) && gr.enabled) {
+        if (!gr.enabled) continue;
+        if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
+            (g_disableTap  && isTrollTapToBlock(gr, view))) {
             gr.enabled = NO;
             [g_managedGestures addObject:gr];
         }
     }
-    for (UIView *sub in view.subviews) disableMatchingPansInView(sub);
+    for (UIView *sub in view.subviews) disableMatchingInView(sub);
 }
 
 static void reenableManagedGestures(void) {
@@ -97,34 +104,29 @@ static void enumerateAllWindows(void (^block)(UIWindow *w)) {
     for (UIWindow *w in app.windows) emit(w);
 }
 
-// 拨开关时主动回扫：禁用已存在的拖动 pan（覆盖“先开浮窗后拨开关”与常驻手势）
-static void applyDisable(BOOL on) {
-    if (on) {
-        enumerateAllWindows(^(UIWindow *w) { disableMatchingPansInView(w); });
-    } else {
-        reenableManagedGestures();
+// 拨开关/启动时：先恢复我们之前置过的所有手势，再按当前开关重新禁用。
+// 这样“关拖动留点按”等部分切换也能正确恢复。
+static void applyDisable(void) {
+    reenableManagedGestures();
+    if (g_disableDrag || g_disableTap) {
+        enumerateAllWindows(^(UIWindow *w) { disableMatchingInView(w); });
     }
 }
 
 static void reloadSettings(void) {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
-    BOOL newDisabled = [d boolForKey:kDisableKey]; // 默认 NO（关闭）
-    if (newDisabled != g_disabled) {
-        g_disabled = newDisabled;
-        applyDisable(g_disabled);
-    } else {
-        g_disabled = newDisabled;
-    }
+    g_disableDrag = [d boolForKey:kDragKey];  // 默认 NO
+    g_disableTap  = [d boolForKey:kTapKey];   // 默认 NO
+    applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     reloadSettings();
-    if (g_disabled) applyDisable(YES);
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (g_disabled) applyDisable(YES);
+        reloadSettings();
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
@@ -134,21 +136,22 @@ static void reloadSettings(void) {
 }
 
 /*
- * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗“拖动”（独立开关，默认关）
+ * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗交互（两个独立开关，默认都关）
  *
  * 行为：
- * 1) 开关 ON 时：
- *    - 已存在的拖动 pan（含常驻、tweak 加载前加好的）→ 拨开关/启动时主动遍历全窗口树置 enabled=NO。
- *    - 新创建的拖动 pan（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不调用 %orig）。
- * 2) 开关 OFF 时：恢复我们置过的手势。
- * 只动 UIPan（拖动），不动 UITap / UILongPress（关闭按钮等照常）；
+ * 1) 开关开时：
+ *    - 已存在的命中手势（含常驻、tweak 加载前加好的）→ 拨开关/启动时主动遍历全窗口树置 enabled=NO。
+ *    - 新创建的手势（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不 %orig）。
+ * 2) 开关关时：恢复我们置过的手势。
+ * 只动 UIPan（拖动）/ UITap（点按），不动 UILongPress；
  * 不拦“系统手势层”上的手势（TrollOpen 的边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
  * 识别“属于 TrollOpen”：手势的 target 回调类是 TOJB/Troll。
  */
 %hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    if (g_disabled && isTrollMovePanToBlock(gr, self)) {
-        return; // 直接拦掉这个拖动手势（覆盖浮窗重建场景）
+    if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
+        (g_disableTap  && isTrollTapToBlock(gr, self))) {
+        return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     }
     %orig;
 }

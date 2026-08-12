@@ -12,15 +12,9 @@
 	<string>1.0.0</string>
 	<key>CFBundlePackageType</key>
 	<string>BNDL</string>
-	<key>CFBundleSignature</key>
-	<string>????</string>
-	<key>CFBundleExecutable</key>
-	<string></string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
-	<key>NSPrincipalClass</key>
-	<string></string>
 </dict>
 </plist>
