@@ -1,0 +1,12 @@
+--- !tapi-tbd
+tbd-version: 3
+targets:          [ arm64-apple-ios15.0, arm64e-apple-ios15.0 ]
+install-name:     /System/Library/PrivateFrameworks/Preferences.framework/Preferences
+current-version:  1.0.0
+compatibility-version: 1.0.0
+exports:
+  - archs:           [ arm64, arm64e ]
+    symbols:         [ ]
+    objc-classes:    [ PSListController ]
+    objc-metaclasses: [ PSListController ]
+    weak-symbols:    [ ]
