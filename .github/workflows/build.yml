@@ -12,8 +12,25 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build (Theos)
-        uses: huami1314/theos-action@main
+      - name: Install dependencies (dpkg ldid)
+        run: brew install dpkg ldid
+
+      - name: Clone Theos
+        run: |
+          git clone --recurse-submodules https://github.com/theos/theos.git $HOME/theos
+
+      - name: Download iOS SDK
+        run: |
+          curl -sL https://github.com/theos/sdks/archive/master.zip -o /tmp/sdk.zip
+          unzip -q /tmp/sdk.zip -d /tmp/sdks
+          mkdir -p $HOME/theos/sdks
+          cp -r /tmp/sdks/*/iPhoneOS*.sdk $HOME/theos/sdks/
+
+      - name: Build package
+        run: |
+          export THEOS=$HOME/theos
+          export PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"
+          make package FINALPACKAGE=1
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
