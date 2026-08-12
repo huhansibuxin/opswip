@@ -16,5 +16,9 @@
 	<string>6.0</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>TrollGestureKillerPrefs</string>
+	<key>NSPrincipalClass</key>
+	<string>TrollGestureKillerPrefsRootListController</string>
 </dict>
 </plist>

@@ -5,10 +5,14 @@
 	<key>cell</key>
 	<string>PSLinkCell</string>
 	<key>bundle</key>
-	<string>TrollGestureKiller</string>
+	<string>TrollGestureKillerPrefs</string>
+	<key>detail</key>
+	<string>TrollGestureKillerPrefsRootListController</string>
+	<key>icon</key>
+	<string>icon.png</string>
 	<key>label</key>
 	<string>TrollGestureKiller</string>
-	<key>detail</key>
-	<string>PSListController</string>
+	<key>isController</key>
+	<true/>
 </dict>
 </plist>
