@@ -26,19 +26,23 @@ static BOOL viewBelongsToTroll(UIView *view) {
     return NO;
 }
 
+static void tgk_log(NSString *msg) {
+    // rootless 下 SpringBoard 可写真实路径是 /var/mobile/Documents/
+    NSString *path = @"/var/mobile/Documents/trollgesturekiller.log";
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (fh) { [fh seekToEndOfFile]; [fh writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+    else { [msg writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]; }
+}
+
 static void reloadSettings() {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
     g_disabled = [d boolForKey:kDisableKey];
-    // 调试日志（写入文件，方便 SSH 上看是否真的读到了开关状态）
-    NSString *log = [NSString stringWithFormat:@"[TrollGestureKiller] disabled=%d\n", g_disabled];
-    NSString *path = @"/var/jb/var/mobile/Documents/trollgesturekiller.log";
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (fh) { [fh seekToEndOfFile]; [fh writeData:[log dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
-    else { [log writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]; }
+    tgk_log([NSString stringWithFormat:@"[TrollGestureKiller] settings -> disabled=%d\n", g_disabled]);
 }
 
 %ctor {
     reloadSettings();
+    tgk_log([NSString stringWithFormat:@"[TrollGestureKiller] LOADED (initial disabled=%d)\n", g_disabled]);
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
         (CFNotificationCallback)reloadSettings,
@@ -73,6 +77,8 @@ static void reloadSettings() {
     if (g_disabled && viewBelongsToTroll(self) &&
         ([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
          [gr isKindOfClass:[UISwipeGestureRecognizer class]])) {
+        tgk_log([NSString stringWithFormat:@"[TrollGestureKiller] BLOCKED %s on <%s:%p>\n",
+                 object_getClassName(gr), object_getClassName(self), self]);
         return;
     }
     %orig;
