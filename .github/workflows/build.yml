@@ -32,7 +32,7 @@ jobs:
           rm -rf sdks-master master.zip
 
       - name: Build
-        run: make package
+        run: make package FINALPACKAGE=1
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
