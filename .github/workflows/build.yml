@@ -21,10 +21,22 @@ jobs:
 
       - name: Download iOS SDK
         run: |
-          curl -sL https://github.com/theos/sdks/archive/master.zip -o /tmp/sdk.zip
+          mkdir -p $HOME/theos/sdks /tmp/sdks
+          for i in 1 2 3 4 5; do
+            echo "== SDK download attempt $i =="
+            if curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 \
+                 https://github.com/theos/sdks/archive/master.zip -o /tmp/sdk.zip; then
+              echo "download ok"
+              break
+            fi
+            echo "download failed, retrying..."
+            rm -f /tmp/sdk.zip
+            sleep 5
+          done
+          test -f /tmp/sdk.zip || { echo "SDK download failed after retries"; exit 1; }
           unzip -q /tmp/sdk.zip -d /tmp/sdks
-          mkdir -p $HOME/theos/sdks
           cp -r /tmp/sdks/*/iPhoneOS*.sdk $HOME/theos/sdks/
+          ls -la $HOME/theos/sdks/
 
       - name: Build (compile only)
         run: |
