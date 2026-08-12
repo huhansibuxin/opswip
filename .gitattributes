@@ -1,0 +1,2 @@
+# 防止 Windows 端 git 把 .tbd 桩文件转成 CRLF 导致 ld 解析失败("unknown file type")
+*.tbd binary
