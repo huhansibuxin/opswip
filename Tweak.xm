@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #include <substrate.h>
 #import <objc/runtime.h>
+#import <CoreFoundation/CoreFoundation.h>
 
 // 两个独立开关（与 PreferenceBundle 的 Root.plist 保持一致）
 static NSString *const kDragKey  = @"disableFloatingSwipe"; // 禁用窗口拖动
@@ -113,10 +114,19 @@ static void applyDisable(void) {
     }
 }
 
+// 读开关：必须用 CFPreferencesGetAppBooleanValue 直接向 cfprepsd 取新鲜值。
+// SpringBoard 是常驻守护进程，NSUserDefaults 有进程内缓存，Settings 写完后读到的是旧值
+// -> 拨开关不实时生效、非要注销(tweak 重载)才生效。CFPreferences 绕过该缓存，实时生效。
+static BOOL tgk_bool(NSString *key, BOOL def) {
+    Boolean valid = false;
+    Boolean v = CFPreferencesGetAppBooleanValue((CFStringRef)key,
+                                                 (CFStringRef)kDefaultsDomain, &valid);
+    return valid ? (BOOL)v : def;
+}
+
 static void reloadSettings(void) {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
-    g_disableDrag = [d boolForKey:kDragKey];  // 默认 NO
-    g_disableTap  = [d boolForKey:kTapKey];   // 默认 NO
+    g_disableDrag = tgk_bool(kDragKey, NO);  // 默认 NO
+    g_disableTap  = tgk_bool(kTapKey,  NO);  // 默认 NO
     applyDisable();
 }
 
