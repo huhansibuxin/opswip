@@ -10,8 +10,8 @@ static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated"
 static BOOL g_disabled = NO;
 
 // 弱引用表：
-//   g_trollViews      —— 收到过 pan/swipe 手势的 TOJB 自身类视图（用来在拨开关时回扫）
-//   g_managedGestures —— 我们已置 enabled=NO 的手势（用来拨回开关时恢复）
+//   g_trollViews      —— 承载过 TrollOpen 手势的视图（诊断/回扫用）
+//   g_managedGestures —— 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_trollViews = nil;
 static NSHashTable *g_managedGestures = nil;
 
@@ -39,9 +39,9 @@ static void tgk_log(NSString *msg) {
     }
 }
 
-// 视图“自身类”（含其父类链）是否含 TOJB / Troll
-static BOOL isTrollOwnClass(UIView *v) {
-    Class c = object_getClass(v);
+// 对象自身类（含父类链）是否含 TOJB / Troll
+static BOOL isTrollClass(id obj) {
+    Class c = object_getClass(obj);
     while (c) {
         const char *name = class_getName(c);
         if (name && (strstr(name, "TOJB") || strstr(name, "Troll"))) return YES;
@@ -50,25 +50,34 @@ static BOOL isTrollOwnClass(UIView *v) {
     return NO;
 }
 
-// 递归：仅对 TOJB 自身类视图禁用其 pan/swipe 手势；只下钻 TOJB 子视图，
-// 不碰宿主 App 的 UIScrollView 等普通内容（避免把浮窗里 App 的滚动也禁掉）。
-static void disablePanSwipeInView(UIView *view) {
+static BOOL isPanSwipe(UIGestureRecognizer *gr) {
+    return [gr isKindOfClass:[UIPanGestureRecognizer class]] ||
+           [gr isKindOfClass:[UISwipeGestureRecognizer class]];
+}
+
+// 是否“属于 TrollOpen 的拖/滑动手势”：
+//   手势自身是 TOJB 类，或宿主视图是 TOJB 类。
+// 关键修正：浮窗拖动手势 TOJBClass041（UIPan 子类）被加到系统
+// UISystemGestureView 上（视图类名不含 TOJB），所以必须看“手势类”
+// 而非只看“视图类”，否则永远漏判。
+static BOOL isTrollPanSwipe(UIGestureRecognizer *gr, UIView *view) {
+    return isPanSwipe(gr) && (isTrollClass(gr) || isTrollClass(view));
+}
+
+// 递归遍历视图树，禁用属于 TrollOpen 的 pan/swipe 手势
+static void disableTrollGesturesInView(UIView *view) {
+    if (!view) return;
     if (!g_managedGestures) g_managedGestures = [NSHashTable weakObjectsHashTable];
-    if (isTrollOwnClass(view)) {
-        for (UIGestureRecognizer *gr in view.gestureRecognizers) {
-            if (([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
-                 [gr isKindOfClass:[UISwipeGestureRecognizer class]]) && gr.enabled) {
-                gr.enabled = NO;
-                [g_managedGestures addObject:gr];
-                tgk_log([NSString stringWithFormat:
-                         @"[TrollGestureKiller] DISABLED %s on <%s:%p>\n",
-                         object_getClassName(gr), object_getClassName(view), view]);
-            }
-        }
-        for (UIView *sub in view.subviews) {
-            if (isTrollOwnClass(sub)) disablePanSwipeInView(sub);
+    for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        if (isTrollPanSwipe(gr, view) && gr.enabled) {
+            gr.enabled = NO;
+            [g_managedGestures addObject:gr];
+            tgk_log([NSString stringWithFormat:
+                     @"[TrollGestureKiller] DISABLED %s on <%s:%p>\n",
+                     object_getClassName(gr), object_getClassName(view), view]);
         }
     }
+    for (UIView *sub in view.subviews) disableTrollGesturesInView(sub);
 }
 
 static void reenableManagedGestures(void) {
@@ -96,39 +105,12 @@ static void enumerateAllWindows(void (^block)(UIWindow *w)) {
     }
 }
 
-// 诊断：dump 当前所有 window 视图树里带 pan/swipe 手势的视图类名（确认浮窗真实类名）
-static void dumpViewPan(UIView *v, int depth) {
-    if (!v || depth > 24) return;
-    for (UIGestureRecognizer *gr in v.gestureRecognizers) {
-        if ([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
-            [gr isKindOfClass:[UISwipeGestureRecognizer class]]) {
-            tgk_log([NSString stringWithFormat:
-                     @"[TrollGestureKiller] DUMP pan gr=%s on view=%s TOJB=%d\n",
-                     object_getClassName(gr), object_getClassName(v), isTrollOwnClass(v)]);
-        }
-    }
-    for (UIView *s in v.subviews) dumpViewPan(s, depth + 1);
-}
-static void dumpAllPanGestures(void) {
-    enumerateAllWindows(^(UIWindow *w) {
-        tgk_log([NSString stringWithFormat:@"[TrollGestureKiller] DUMP window=%s\n", object_getClassName(w)]);
-        dumpViewPan(w, 0);
-    });
-}
-
-// 拨开关时主动回扫：禁用已存在的 pan/swipe（解决"先开浮窗后拨开关"的时序问题）
+// 拨开关时主动回扫：禁用已存在的 pan/swipe（解决“先开浮窗后拨开关”的时序问题）
 static void applyDisable(BOOL on) {
     if (on) {
-        dumpAllPanGestures(); // 诊断：先把当前所有 pan/swipe 宿主类名打出来
-        if (g_trollViews) {
-            for (UIView *v in g_trollViews) {
-                if (v) disablePanSwipeInView(v);
-            }
-        }
-        // 兜底：直接扫一遍当前存活的 TOJB 窗口（覆盖尚未被记录的情况）
-        enumerateAllWindows(^(UIWindow *w) {
-            if (isTrollOwnClass(w)) disablePanSwipeInView(w);
-        });
+        // 遍历所有 window 的整棵视图树，禁用 TrollOpen 的 pan/swipe 手势
+        // （覆盖已存在的浮窗，含挂在系统 UISystemGestureView 上的 TOJBClass041）
+        enumerateAllWindows(^(UIWindow *w) { disableTrollGesturesInView(w); });
     } else {
         reenableManagedGestures();
     }
@@ -162,39 +144,29 @@ static void reloadSettings(void) {
 }
 
 /*
- * 主方案：
- * 1) 记录所有加到 TOJB 自身类视图上的 pan/swipe 手势（无论开关状态），存入 g_trollViews。
+ * 主方案（已修正识别条件）：
+ * 1) 记录所有承载 TrollOpen 手势（手势类或视图类含 TOJB/Troll）的 pan/swipe 手势，存入 g_trollViews。
  * 2) 开关 ON 时：
- *    - 已存在的手势（浮窗创建时加好的）→ 拨开关瞬间主动遍历 g_trollViews 置 enabled=NO。
+ *    - 已存在的手势（浮窗创建时加好的，含加到系统 UISystemGestureView 的 TOJBClass041）
+ *      → 拨开关瞬间主动遍历全窗口树置 enabled=NO。
  *    - 新创建的手势（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不调用 %orig）。
  * 3) 开关 OFF 时：恢复我们置过的手势。
  * 只动 UIPan / UISwipe（拖动/滑动），不动 UITap / UILongPress（关闭按钮等照常）；
- * 只动 TOJB 自身类视图，不碰宿主 App 内部滚动。
+ * 识别同时看“手势类”和“视图类”是否含 TOJB / Troll。
  */
 %hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    BOOL isPanSwipe = [gr isKindOfClass:[UIPanGestureRecognizer class]] ||
-                      [gr isKindOfClass:[UISwipeGestureRecognizer class]];
-    if (isPanSwipe) {
-        // 诊断：无条件打印宿主视图完整类名链，确认浮窗真实类名（稳定版会去掉）
-        Class c = object_getClass(self);
-        NSMutableString *chain = [NSMutableString string];
-        while (c) { [chain appendFormat:@"%s ", class_getName(c)]; c = class_getSuperclass(c); }
+    if (isPanSwipe(gr) && isTrollPanSwipe(gr, self)) {
+        [g_trollViews addObject:self];
         tgk_log([NSString stringWithFormat:
-                 @"[TrollGestureKiller] PAN? view=%s gr=%s chain=<%@>\n",
-                 object_getClassName(self), object_getClassName(gr), chain]);
-        if (isTrollOwnClass(self)) {
-            [g_trollViews addObject:self];
+                 @"[TrollGestureKiller] RECORD %s on <%s:%p> (disabled=%d)\n",
+                 object_getClassName(gr), object_getClassName(self), self, g_disabled]);
+        if (g_disabled) {
+            // 开关已开：直接拦掉这个新加的拖动手势（覆盖浮窗重建场景）
             tgk_log([NSString stringWithFormat:
-                     @"[TrollGestureKiller] RECORD %s on <%s:%p> (disabled=%d)\n",
-                     object_getClassName(gr), object_getClassName(self), self, g_disabled]);
-            if (g_disabled) {
-                // 开关已开：直接拦掉这个新加的拖动手势（覆盖浮窗重建场景）
-                tgk_log([NSString stringWithFormat:
-                         @"[TrollGestureKiller] BLOCK-NEW %s on <%s:%p>\n",
-                         object_getClassName(gr), object_getClassName(self), self]);
-                return;
-            }
+                     @"[TrollGestureKiller] BLOCK-NEW %s on <%s:%p>\n",
+                     object_getClassName(gr), object_getClassName(self), self]);
+            return;
         }
     }
     %orig;
