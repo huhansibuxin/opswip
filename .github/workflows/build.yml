@@ -38,38 +38,16 @@ jobs:
           cp -r /tmp/sdks/*/iPhoneOS*.sdk $HOME/theos/sdks/
           ls -la $HOME/theos/sdks/
 
-      - name: Build (compile only)
+      - name: Build rootless deb with Theos
         run: |
           export THEOS=$HOME/theos
           export PATH="/opt/homebrew/opt/make/libexec/gnubin:$PATH"
-          make FINALPACKAGE=1
-
-      - name: Assemble rootless deb (install to TweakInject)
-        run: |
-          set -e
-          export THEOS=$HOME/theos
-          # theos 编译产物位置
-          DYLIB=""
-          for p in .theos/obj/TrollGestureKiller.dylib obj/TrollGestureKiller.dylib .theos/TrollGestureKiller.dylib; do
-            if [ -f "$p" ]; then DYLIB="$p"; break; fi
-          done
-          echo "dylib = $DYLIB"
-          test -n "$DYLIB"
-          VER=$(grep '^Version:' control | awk '{print $2}')
-          PKG="com.boss.trollgesturekiller_${VER}_iphoneos-arm64"
-          rm -rf "$PKG" && mkdir -p "$PKG/DEBIAN" "$PKG/usr/lib/TweakInject"
-          cp "$DYLIB" "$PKG/usr/lib/TweakInject/TrollGestureKiller.dylib"
-          cp TrollGestureKiller.plist "$PKG/usr/lib/TweakInject/TrollGestureKiller.plist"
-          cp control "$PKG/DEBIAN/control"
-          # 计算 installed-size
-          SIZE=$(du -k -s "$PKG/usr" | cut -f1)
-          echo "Installed-Size: $SIZE" >> "$PKG/DEBIAN/control"
-          dpkg-deb -b --root-owner-group "$PKG" "${PKG}.deb"
-          ls -la "${PKG}.deb"
-          echo "DEB=${PKG}.deb" >> "$GITHUB_ENV"
+          make package FINALPACKAGE=1
+          echo "=== generated packages ==="
+          ls -la .theos/packages/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: TrollGestureKiller
-          path: "*.deb"
+          path: .theos/packages/*.deb
