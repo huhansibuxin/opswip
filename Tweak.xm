@@ -55,13 +55,31 @@ static BOOL isPanSwipe(UIGestureRecognizer *gr) {
            [gr isKindOfClass:[UISwipeGestureRecognizer class]];
 }
 
+// 手势的 target 回调对象是否是 TrollOpen（TOJB/Troll）类？
+// 关键：真拖浮窗的手势是普通 UIPanGestureRecognizer（类名不含 TOJB），
+// 它加到系统视图（UISystemGestureView 等）上，但回调 target 是 TrollOpen 的
+// TOJB 控制器 —— 所以必须看“target 类”，光看手势类/视图类永远漏判。
+static BOOL gestureTargetsTroll(UIGestureRecognizer *gr) {
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target && isTrollClass(target)) return YES;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
 // 是否“属于 TrollOpen 的拖/滑动手势”：
-//   手势自身是 TOJB 类，或宿主视图是 TOJB 类。
-// 关键修正：浮窗拖动手势 TOJBClass041（UIPan 子类）被加到系统
-// UISystemGestureView 上（视图类名不含 TOJB），所以必须看“手势类”
-// 而非只看“视图类”，否则永远漏判。
+//   手势自身是 TOJB 类，或宿主视图是 TOJB 类，或手势的 target 回调是 TrollOpen 类。
+// （浮窗拖动手势 V_headerPanGesture / V_activePanGesture 是普通 UIPan，
+//  加在系统视图上，只能靠 target 类识别。）
 static BOOL isTrollPanSwipe(UIGestureRecognizer *gr, UIView *view) {
-    return isPanSwipe(gr) && (isTrollClass(gr) || isTrollClass(view));
+    if (!isPanSwipe(gr)) return NO;
+    if (isTrollClass(gr)) return YES;
+    if (isTrollClass(view)) return YES;
+    if (gestureTargetsTroll(gr)) return YES;
+    return NO;
 }
 
 // 递归遍历视图树，禁用属于 TrollOpen 的 pan/swipe 手势
@@ -72,9 +90,13 @@ static void disableTrollGesturesInView(UIView *view) {
         if (isTrollPanSwipe(gr, view) && gr.enabled) {
             gr.enabled = NO;
             [g_managedGestures addObject:gr];
+            id tgt = nil;
+            @try { NSArray *ts = [gr valueForKey:@"_targets"];
+                   if (ts.count) tgt = [ts.firstObject valueForKey:@"_target"]; } @catch (NSException *e) {}
             tgk_log([NSString stringWithFormat:
-                     @"[TrollGestureKiller] DISABLED %s on <%s:%p>\n",
-                     object_getClassName(gr), object_getClassName(view), view]);
+                     @"[TrollGestureKiller] DISABLED %s on <%s:%p> target=<%s>\n",
+                     object_getClassName(gr), object_getClassName(view), view,
+                     tgt ? object_getClassName(tgt) : "?"]);
         }
     }
     for (UIView *sub in view.subviews) disableTrollGesturesInView(sub);
@@ -94,15 +116,19 @@ static void reenableManagedGestures(void) {
 
 static void enumerateAllWindows(void (^block)(UIWindow *w)) {
     UIApplication *app = UIApplication.sharedApplication;
+    NSMutableSet *seen = [NSMutableSet set];
+    void (^emit)(UIWindow *) = ^(UIWindow *w) {
+        if (w && ![seen containsObject:w]) { [seen addObject:w]; block(w); }
+    };
     if ([app respondsToSelector:@selector(connectedScenes)]) {
         for (UIScene *s in app.connectedScenes) {
             if ([s isKindOfClass:[UIWindowScene class]]) {
-                for (UIWindow *w in [(UIWindowScene *)s windows]) block(w);
+                for (UIWindow *w in [(UIWindowScene *)s windows]) emit(w);
             }
         }
-    } else {
-        for (UIWindow *w in app.windows) block(w);
     }
+    // 兜底：部分浮窗 window 可能不挂在 scene.windows 上
+    for (UIWindow *w in app.windows) emit(w);
 }
 
 // 拨开关时主动回扫：禁用已存在的 pan/swipe（解决“先开浮窗后拨开关”的时序问题）
@@ -158,9 +184,13 @@ static void reloadSettings(void) {
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     if (isPanSwipe(gr) && isTrollPanSwipe(gr, self)) {
         [g_trollViews addObject:self];
+        id tgt = nil;
+        @try { NSArray *ts = [gr valueForKey:@"_targets"];
+               if (ts.count) tgt = [ts.firstObject valueForKey:@"_target"]; } @catch (NSException *e) {}
         tgk_log([NSString stringWithFormat:
-                 @"[TrollGestureKiller] RECORD %s on <%s:%p> (disabled=%d)\n",
-                 object_getClassName(gr), object_getClassName(self), self, g_disabled]);
+                 @"[TrollGestureKiller] RECORD %s on <%s:%p> target=<%s> (disabled=%d)\n",
+                 object_getClassName(gr), object_getClassName(self), self,
+                 tgt ? object_getClassName(tgt) : "?", g_disabled]);
         if (g_disabled) {
             // 开关已开：直接拦掉这个新加的拖动手势（覆盖浮窗重建场景）
             tgk_log([NSString stringWithFormat:
