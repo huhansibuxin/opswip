@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #include <substrate.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 
 // 开关 key 与 domain（与注入到 TrollOpen 设置页里的 PSSwitchCell 保持一致）
 static NSString *const kDisableKey = @"disableFloatingSwipe";
@@ -14,17 +15,27 @@ static BOOL g_disabled = NO;
 static NSHashTable *g_trollViews = nil;
 static NSHashTable *g_managedGestures = nil;
 
-static NSString *const kLogPath = @"/var/mobile/Documents/trollgesturekiller.log";
+static NSString *const kLogPaths[] = {
+    @"/var/mobile/Library/Caches/trollgesturekiller.log", // SpringBoard 沙箱内最可能可写
+    @"/var/mobile/Documents/trollgesturekiller.log",
+    @"/tmp/trollgesturekiller.log",
+};
 
 static void tgk_log(NSString *msg) {
-    // rootless 下 SpringBoard 可写真实路径是 /var/mobile/Documents/
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kLogPath];
-    if (fh) {
-        [fh seekToEndOfFile];
-        [fh writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    } else {
-        [msg writeToFile:kLogPath atomically:NO encoding:NSUTF8StringEncoding error:nil];
+    // 额外走 unified log，oslog 可读（即使文件沙箱被禁也能看到）
+    os_log(OS_LOG_DEFAULT, "%{public}s", [msg UTF8String]);
+    // 依次尝试多个路径，命中一个即返回
+    for (int i = 0; i < 3; i++) {
+        NSString *path = kLogPaths[i];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:[msg dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+            return;
+        } else {
+            if ([msg writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil]) return;
+        }
     }
 }
 
