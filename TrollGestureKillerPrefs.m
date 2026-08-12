@@ -16,8 +16,8 @@
 - (NSArray *)specifiers {
     if (!_specifiers) {
         // 标准写法: 从本 bundle 的 Root.plist 加载开关。
-        // 第一次调用时 self 已完全初始化, bundleForClass 能正确解析到本 .bundle。
-        _specifiers = [[self loadSpecifiersFromPlistName:@"Root" target:self] retain];
+        // ARC 下 ivar 默认 strong, 直接赋值即等价于非 ARC 的 retain, 不可再手写 retain。
+        _specifiers = [self loadSpecifiersFromPlistName:@"Root" target:self];
     }
     return _specifiers;
 }
