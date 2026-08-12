@@ -2,17 +2,27 @@
 #include <substrate.h>
 #import <objc/runtime.h>
 
-// 设置开关 key（在 TrollOpen 设置页里新增的"禁用窗口滑动"开关）
+// 开关 key 与 domain（和我注入到 TrollOpen 设置页里的 PSSwitchCell 保持一致）
 static NSString *const kDisableKey = @"disableFloatingSwipe";
-// 用独立 defaults domain, 与 TrollOpen 自身设置隔离, 避免互相干扰
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disabled = NO;
 
+// 判断某个对象是不是 TrollOpen 的视图/类（类名链里含 TOJB / Troll / TrollOpen）
+static BOOL classChainIsTroll(id obj) {
+    Class c = object_getClass(obj);
+    while (c) {
+        const char *name = class_getName(c);
+        if (name && (strstr(name, "TOJB") || strstr(name, "Troll"))) return YES;
+        c = class_getSuperclass(c);
+    }
+    return NO;
+}
+
 static void reloadSettings() {
     NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
     g_disabled = [d boolForKey:kDisableKey];
-    // 调试日志（写入文件，方便 SSH 上看）
+    // 调试日志（写入文件，方便 SSH 上看是否真的读到了开关状态）
     NSString *log = [NSString stringWithFormat:@"[TrollGestureKiller] disabled=%d\n", g_disabled];
     NSString *path = @"/var/jb/var/mobile/Documents/trollgesturekiller.log";
     NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
@@ -32,40 +42,29 @@ static void reloadSettings() {
 /*
  * 主方案：让"所有边缘触摸区域"返回空数组。
  * 边缘区域 (allEdgeTouchRegions) 定义了手势可触发的位置，
- * 返回空 -> 没有可滑动/可点击的区域 -> 窗口滑动与点击全部失效。
- * 如果该 selector 在混淆版里被改名，Logos 会自动跳过（不影响其它 hook）。
+ * 返回空 -> 没有可滑动/可点击的边缘区域。
+ * 若 TOJBFloating 这个类或在混淆版里被改名，Logos 会自动跳过，无副作用。
  */
 %hook TOJBFloating
 - (NSArray *)allEdgeTouchRegions {
     if (g_disabled) return @[];
     return %orig;
 }
-
-/*
- * 兜底方案 A：即便 getter 名被混淆，也禁止把 pan/tap/swipe 类手势
- * 加到浮窗上（不依赖任何混淆方法名，只认类名 TOJBFloating + 标准 UIView 方法）。
- */
-- (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    if (g_disabled &&
-        ([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
-         [gr isKindOfClass:[UITapGestureRecognizer class]] ||
-         [gr isKindOfClass:[UISwipeGestureRecognizer class]])) {
-        return;
-    }
-    %orig;
-}
 %end
 
 /*
- * 兜底方案 B：TOJBBarGestureBridge 是"手势桥接类"，很可能是真正把
- * pan/tap/swipe 手势挂到浮窗上的对象。同样禁止其添加上述手势。
- * 若该类在运行时不存在，Logos 会自动跳过，无任何副作用。
+ * 兜底方案（关键修复）：浮窗的"拖动/滑动"手势是加在那些"交互条"
+ * （蓝/绿/黄条，设置 footer 里写了"拖动缩放/拖动调整位置"）上的，
+ * 而那些条是 TrollOpen 自己的视图类（类名含 TOJB/Troll）。
+ * 直接 hook UIView 的 addGestureRecognizer:，仅当接收者是 TrollOpen 视图、
+ * 且手势是 UIPan / UISwipe（即"拖动/滑动"）时才拦截。
+ * 不碰 SpringBoard 自身手势，也不拦点击/长按（关闭按钮等仍能点）。
+ * 命中不到具体类也能生效——只要类名链里带 TOJB/Troll 就拦。
  */
-%hook TOJBBarGestureBridge
+%hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    if (g_disabled &&
+    if (g_disabled && classChainIsTroll(self) &&
         ([gr isKindOfClass:[UIPanGestureRecognizer class]] ||
-         [gr isKindOfClass:[UITapGestureRecognizer class]] ||
          [gr isKindOfClass:[UISwipeGestureRecognizer class]])) {
         return;
     }
