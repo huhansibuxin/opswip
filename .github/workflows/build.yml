@@ -20,6 +20,8 @@ jobs:
           echo "THEOS_PACKAGE_SCHEME=rootless" >> $GITHUB_ENV
 
       - name: Install dependencies
+        env:
+          HOMEBREW_NO_REQUIRE_TAP_TRUST: "1"
         run: brew install dpkg ldid
 
       - name: Install SDK
