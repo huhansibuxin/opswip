@@ -245,8 +245,15 @@ static void reloadSettings(void) {
     applyDisable();
 }
 
+// CFNotificationCenter 回调必须使用正确的 5 参数签名。
+// 之前把 reloadSettings(void) 强制转成 CFNotificationCallback，通知触发时参数被污染，
+// 导致 NSStringFromSelector 读到带 PAC 的坏指针，SpringBoard 直接 EXC_BAD_ACCESS 进安全模式。
+static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
+    reloadSettings();
+}
+
 %ctor {
-    tgk_dbg(@"==== TGK_CTOR_RAN v1.0.0 (FAT+resigned) ====");
+    tgk_dbg(@"==== TGK_CTOR_RAN v1.0.0 (single-arch) ====");
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -256,7 +263,7 @@ static void reloadSettings(void) {
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
-        (CFNotificationCallback)reloadSettings,
+        tgk_settingsChanged,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
 }
