@@ -37,6 +37,25 @@ static BOOL gestureTargetsTroll(UIGestureRecognizer *gr) {
     return NO;
 }
 
+// 视图(及其父链/window)是否属于 Open 的“截图 UI”。
+// Open 的区域截图跑在独立的 ScreenshotWindow 上(类名含 Screenshot), 框选 pan / 裁剪 tap 都挂在这里。
+// 我们的开关若拦了它们, 截图一唤出就卡死在灰蒙层。故截图 UI 整体放行。
+// 注意: 浮窗拖拽热区(activePanRegion / bottomTouchRegion 等)类名不含 Screenshot, 仍会被正常拦截。
+static BOOL isScreenshotUI(UIView *v) {
+    UIView *cur = v;
+    while (cur) {
+        const char *n = class_getName(object_getClass(cur));
+        if (n && strstr(n, "Screenshot")) return YES;
+        UIWindow *w = cur.window;
+        if (w) {
+            const char *wn = class_getName(object_getClass(w));
+            if (wn && strstr(wn, "Screenshot")) return YES;
+        }
+        cur = cur.superview;
+    }
+    return NO;
+}
+
 // 视图是否处在“系统手势层”（UISystemGestureView / _UISystemGestureWindow）。
 // TrollOpen 的“边缘唤出”手势 TOJBClass041 就挂在这里，必须放过后。
 static BOOL isSystemGestureView(UIView *v) {
@@ -51,19 +70,21 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
-// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
+// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）+ 不是截图 UI
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
+    if (isScreenshotUI(view)) return NO;
     return YES;
 }
 
-// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层
+// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层 + 不是截图 UI
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
+    if (isScreenshotUI(view)) return NO;
     return YES;
 }
 
