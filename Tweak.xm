@@ -69,7 +69,8 @@ static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
     return NULL;
 }
 
-// 区域截图相关视图？（视图类含这些字样则整体放行，兜底 action 匹配不到的情况）
+// 区域截图相关视图/窗口？（视图类或所在 window 类名含这些字样则整体放行，
+// 兜底 action 名匹配不到、或 tgk_gestureAction 读不到真实 SEL 的情况）
 static BOOL isRegionScreenshotView(UIView *v) {
     while (v) {
         const char *n = class_getName(object_getClass(v));
@@ -78,6 +79,16 @@ static BOOL isRegionScreenshotView(UIView *v) {
                  strstr(n, "Snapshot") || strstr(n, "Capture") ||
                  strstr(n, "Editor") || strstr(n, "Annotate")))
             return YES;
+        // 所在 window 类名含截图语义关键词 —— 截图界面通常是独立 window
+        UIWindow *w = v.window;
+        if (w) {
+            const char *wn = class_getName(object_getClass(w));
+            if (wn && (strstr(wn, "Screenshot") || strstr(wn, "Snip") ||
+                       strstr(wn, "Capture") || strstr(wn, "Region") ||
+                       strstr(wn, "Annotate") || strstr(wn, "Editor") ||
+                       strstr(wn, "Crop")))
+                return YES;
+        }
         v = v.superview;
     }
     return NO;
@@ -298,7 +309,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.10");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.11");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
