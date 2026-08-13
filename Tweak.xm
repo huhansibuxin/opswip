@@ -14,19 +14,6 @@ static BOOL g_disableTap  = NO;
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
 
-// ===== 临时诊断日志（确认根因/验证修复后删除）=====
-static void tgk_dbg(NSString *fmt, ...) {
-    va_list ap; va_start(ap, fmt);
-    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
-    NSString *path = @"/var/mobile/Library/tgk_debug.log";
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) { [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; fh = [NSFileHandle fileHandleForWritingAtPath:path]; }
-    if (fh) { @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; } @catch (NSException *e) {} [fh closeFile]; }
-}
-static NSString *tgk_clsName(id obj) { return obj ? NSStringFromClass(object_getClass(obj)) : @"nil"; }
-// 探针：输出手势的 target/view/window 类名 + 是否处理 touch-blocker(区域截图) 相关 selector
 // 读取手势真正绑定的 action selector 名。KVC 读 _action 在 iOS16 上会返回 nil,
 // 故直接用 runtime 读 ivar 偏移, 比“target 是否实现该方法”更精确
 // (拖动 pan 与 touch-blocker pan 可能同属一个 target 对象)。
@@ -62,35 +49,13 @@ static BOOL isScreenshotController(id target) {
            [target respondsToSelector:NSSelectorFromString(@"takeScreenshotAndEdit:")] ||
            [target respondsToSelector:NSSelectorFromString(@"delayedScreenshotCapture")];
 }
-static NSString *tgk_probeGR(UIGestureRecognizer *gr) {
-    NSString *tc = @"?"; BOOL tbPan=NO, tbSwipe=NO, bar=NO, shotCtl=NO;
-    NSString *act = @"?";
-    @try {
-        NSArray *targets = [gr valueForKey:@"_targets"];
-        for (id t in targets) {
-            id target = [t valueForKey:@"_target"];
-            if (target) {
-                tc = tgk_clsName(target);
-                if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerPan:")]) tbPan = YES;
-                if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerSwipe:")]) tbSwipe = YES;
-                if ([target respondsToSelector:NSSelectorFromString(@"handleBarGestureCommand:")]) bar = YES;
-                if (isScreenshotController(target)) shotCtl = YES;
-            }
-        }
-        act = tgk_actionName(gr);
-    } @catch (NSException *e) {}
-    NSString *vc = @"?", *wc = @"?";
-    @try { UIView *v = gr.view; if (v) { vc = tgk_clsName(v); if (v.window) wc = tgk_clsName(v.window); } } @catch (NSException *e) {}
-    return [NSString stringWithFormat:@"gr=%@ tgt=%@ act=%@ view=%@ win=%@ TBpan=%d TBswipe=%d Bar=%d ShotCtl=%d",
-            tgk_clsName(gr), tc, act, vc, wc, tbPan, tbSwipe, bar, shotCtl];
-}
 // 手势是否属于“区域截图”流程, 需要放行(不被开关禁用):
 //   (a) action 精确等于 handleTouchBlockerPan:/Swipe: —— 区域截图“滑到哪截哪”的灰蒙层 pan;
 //   (b) target 是截图控制器(TOJBClass046 等) —— 截图裁剪/确认/编辑等其它手势也一并放行。
 // 注意: 必须“精确匹配 action”而非 containsString, 否则若浮窗拖动 pan 的 action 名恰好含
 // TouchBlocker 子串会被误放行, 导致“禁用拖动/点按”开关失效。浮窗拖动 pan(_activePanGesture/
-// _headerPanGesture, target=TOJBClass013/014) 既不是这两个 action, 其 target 也不是截图控制器
-// (已实测 ShotCtl=0), 故一定会被正常禁用, 不影响开关。
+// _headerPanGesture, target=TOJBClass013/014) 既不是这两个 action, 其 target 也不是截图控制器,
+// 故一定会被正常禁用, 不影响开关。
 static BOOL isTouchBlockerGR(UIGestureRecognizer *gr) {
     NSString *act = tgk_actionName(gr);
     if ([act isEqualToString:@"handleTouchBlockerPan:"] ||
@@ -132,11 +97,11 @@ static BOOL isScreenshotUI(UIView *v) {
     UIView *cur = v;
     while (cur) {
         const char *n = class_getName(object_getClass(cur));
-        if (n && strstr(n, "Screenshot")) { tgk_dbg(@"SHOTUI_HIT view=%s", n); return YES; }
+        if (n && strstr(n, "Screenshot")) return YES;
         UIWindow *w = cur.window;
         if (w) {
             const char *wn = class_getName(object_getClass(w));
-            if (wn && strstr(wn, "Screenshot")) { tgk_dbg(@"SHOTUI_HIT win=%s", wn); return YES; }
+            if (wn && strstr(wn, "Screenshot")) return YES;
         }
         cur = cur.superview;
     }
@@ -165,9 +130,7 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     BOOL sys  = isSystemGestureView(view);
     BOOL shot = isScreenshotUI(view);
     BOOL tb   = isTouchBlockerGR(gr);
-    BOOL block = !(sys || shot || tb);
-    tgk_dbg(@"PAN %@ sys=%d shot=%d tb=%d block=%d", tgk_probeGR(gr), sys, shot, tb, block);
-    return block;
+    return !(sys || shot || tb);
 }
 
 // 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层 + 不是截图 UI + 不是 touch-blocker
@@ -177,9 +140,7 @@ static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     BOOL sys  = isSystemGestureView(view);
     BOOL shot = isScreenshotUI(view);
     BOOL tb   = isTouchBlockerGR(gr);
-    BOOL block = !(sys || shot || tb);
-    tgk_dbg(@"TAP %@ sys=%d shot=%d tb=%d block=%d", tgk_probeGR(gr), sys, shot, tb, block);
-    return block;
+    return !(sys || shot || tb);
 }
 
 static void disableMatchingInView(UIView *view) {
@@ -255,7 +216,6 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
 }
 
 %ctor {
-    tgk_dbg(@"==== TGK_CTOR_RAN v1.0.0 (single-arch) ====");
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
