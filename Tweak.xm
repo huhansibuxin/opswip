@@ -27,24 +27,43 @@ static void tgk_dbg(NSString *fmt, ...) {
 }
 static NSString *tgk_clsName(id obj) { return obj ? NSStringFromClass(object_getClass(obj)) : @"nil"; }
 // 探针：输出手势的 target/view/window 类名 + 是否处理 touch-blocker(区域截图) 相关 selector
-// 读取手势真正绑定的 action selector 名（比“target 是否实现该方法”更精确，
-// 因为拖动 pan 与 touch-blocker pan 可能同属一个 target 对象）。
+// 读取手势真正绑定的 action selector 名。KVC 读 _action 在 iOS16 上会返回 nil,
+// 故直接用 runtime 读 ivar 偏移, 比“target 是否实现该方法”更精确
+// (拖动 pan 与 touch-blocker pan 可能同属一个 target 对象)。
 static NSString *tgk_actionName(UIGestureRecognizer *gr) {
     @try {
         NSArray *targets = [gr valueForKey:@"_targets"];
         for (id t in targets) {
-            id a = [t valueForKey:@"_action"];
-            if (!a) continue;
-            SEL sel = NULL;
-            if ([a isKindOfClass:[NSValue class]]) sel = (SEL)[a pointerValue];
-            else if ([a isKindOfClass:[NSNumber class]]) sel = (SEL)[a unsignedLongLongValue];
+            Class tc = object_getClass(t);
+            Ivar iv = class_getInstanceVariable(tc, "_action");
+            if (!iv) continue;
+            SEL sel = *(SEL *)((char *)(__bridge void *)t + ivar_getOffset(iv));
             if (sel) return NSStringFromSelector(sel);
         }
     } @catch (NSException *e) {}
     return @"?";
 }
+// 取手势的第一个 target 对象
+static id tgk_firstTarget(UIGestureRecognizer *gr) {
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target) return target;
+        }
+    } @catch (NSException *e) {}
+    return nil;
+}
+// 截图控制器(Open 的 TOJBClass046 等)的稳定识别: 用其独有方法名, 不依赖随机化的 TOJBClass0xx 编号。
+// 整个截图控制器的手势都需放行(区域截图/裁剪/确认都用它), 否则截图流程卡死。
+static BOOL isScreenshotController(id target) {
+    if (!target) return NO;
+    return [target respondsToSelector:NSSelectorFromString(@"initWithScreenshot:transform:")] ||
+           [target respondsToSelector:NSSelectorFromString(@"takeScreenshotAndEdit:")] ||
+           [target respondsToSelector:NSSelectorFromString(@"delayedScreenshotCapture")];
+}
 static NSString *tgk_probeGR(UIGestureRecognizer *gr) {
-    NSString *tc = @"?"; BOOL tbPan=NO, tbSwipe=NO, bar=NO;
+    NSString *tc = @"?"; BOOL tbPan=NO, tbSwipe=NO, bar=NO, shotCtl=NO;
     NSString *act = @"?";
     @try {
         NSArray *targets = [gr valueForKey:@"_targets"];
@@ -55,21 +74,23 @@ static NSString *tgk_probeGR(UIGestureRecognizer *gr) {
                 if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerPan:")]) tbPan = YES;
                 if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerSwipe:")]) tbSwipe = YES;
                 if ([target respondsToSelector:NSSelectorFromString(@"handleBarGestureCommand:")]) bar = YES;
+                if (isScreenshotController(target)) shotCtl = YES;
             }
         }
         act = tgk_actionName(gr);
     } @catch (NSException *e) {}
     NSString *vc = @"?", *wc = @"?";
     @try { UIView *v = gr.view; if (v) { vc = tgk_clsName(v); if (v.window) wc = tgk_clsName(v.window); } } @catch (NSException *e) {}
-    return [NSString stringWithFormat:@"gr=%@ tgt=%@ act=%@ view=%@ win=%@ TBpan=%d TBswipe=%d Bar=%d",
-            tgk_clsName(gr), tc, act, vc, wc, tbPan, tbSwipe, bar];
+    return [NSString stringWithFormat:@"gr=%@ tgt=%@ act=%@ view=%@ win=%@ TBpan=%d TBswipe=%d Bar=%d ShotCtl=%d",
+            tgk_clsName(gr), tc, act, vc, wc, tbPan, tbSwipe, bar, shotCtl];
 }
-// 手势是否绑定到“触摸拦截层/区域截图”的 action（handleTouchBlockerPan:/Swipe:）。
-// 区域截图“滑到哪截哪”就靠这个 pan；它与浮窗拖动 pan 同属一个 TOJB target 对象，
-// 但 action 不同，按 action 名精确放行，不影响浮窗拖动/点按禁用。
+// 手势是否绑定到“触摸拦截层/区域截图”的 action（handleTouchBlockerPan:/Swipe:），
+// 或 target 是截图控制器。区域截图“滑到哪截哪”就靠这个 pan；它与浮窗拖动 pan 同属一个 TOJB target
+// 对象但 action 不同, 按 action 名 + 截图控制器精确放行, 不影响浮窗拖动/点按禁用。
 static BOOL isTouchBlockerGR(UIGestureRecognizer *gr) {
     NSString *act = tgk_actionName(gr);
     if ([act containsString:@"TouchBlocker"]) return YES;
+    if (isScreenshotController(tgk_firstTarget(gr))) return YES;
     return NO;
 }
 
