@@ -36,11 +36,11 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
-      - name: Re-sign and copy to TweakInject
+      - name: Re-sign and ensure TweakInject layout
         run: |
-          # 1) theos 默认签名在 CI 环境下可能不完整, 用 ldid -S 重签确保 AMFI/ElleKit 能加载。
-          # 2) 老板设备(NathanLR + ElleKit)的 SpringBoard 实际从 /var/jb/usr/lib/TweakInject 加载 tweak,
-          #    不是标准 /var/jb/Library/MobileSubstrate/DynamicLibraries。deb 必须同时包含 TweakInject 路径。
+          # theos 已按 INSTALL_PATH=/usr/lib/TweakInject 把 dylib+plist 装到 TweakInject。
+          # 这里只兜底：若某些 theos 版本仍装在默认目录, 复制到 TweakInject; 并 ldid -S 重签确保 ElleKit 加载。
+          # 用 guard 避免“源路径==目标路径”时 cp 报 identical 退出 1（9ff5666 构建因此失败的根因）。
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
           WORK=/tmp/tgk_pkg
@@ -48,16 +48,15 @@ jobs:
           mkdir -p "$WORK/root"
           dpkg-deb -x "$DEB" "$WORK/root"
           dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
-          DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib' | head -1)
-          PLIST=$(find "$WORK/root" -name 'TrollGestureKiller.plist' | head -1)
-          echo "dylib: $DYLIB"
-          ldid -S "$DYLIB"
-          echo "re-signed dylib"
           DEST="$WORK/root/var/jb/usr/lib/TweakInject"
           mkdir -p "$DEST"
-          cp -f "$DYLIB" "$DEST/TrollGestureKiller.dylib"
-          cp -f "$PLIST" "$DEST/TrollGestureKiller.plist"
-          echo "copied to TweakInject"
+          for f in TrollGestureKiller.dylib TrollGestureKiller.plist; do
+            src=$(find "$WORK/root" -name "$f" | head -1)
+            [ -z "$src" ] && { echo "!! missing $f"; exit 1; }
+            if [ "$src" != "$DEST/$f" ]; then cp -f "$src" "$DEST/$f"; echo "copied $f -> TweakInject"; else echo "$f already in TweakInject (no copy)"; fi
+          done
+          ldid -S "$DEST/TrollGestureKiller.dylib"
+          echo "re-signed dylib"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
