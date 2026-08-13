@@ -45,11 +45,11 @@ static BOOL isScreenshotUI(UIView *v) {
     UIView *cur = v;
     while (cur) {
         const char *n = class_getName(object_getClass(cur));
-        if (n && strstr(n, "Screenshot")) return YES;
+        if (n && strstr(n, "Screenshot")) { tgk_dbg(@"SHOTUI_HIT view=%s", n); return YES; }
         UIWindow *w = cur.window;
         if (w) {
             const char *wn = class_getName(object_getClass(w));
-            if (wn && strstr(wn, "Screenshot")) return YES;
+            if (wn && strstr(wn, "Screenshot")) { tgk_dbg(@"SHOTUI_HIT win=%s", wn); return YES; }
         }
         cur = cur.superview;
     }
@@ -70,22 +70,76 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
-// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）+ 不是截图 UI
+// ===== 临时诊断日志（确认根因/验证修复后删除）=====
+static void tgk_dbg(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+    NSString *path = @"/var/jb/tmp/tgk_debug.log";
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) { [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil]; fh = [NSFileHandle fileHandleForWritingAtPath:path]; }
+    if (fh) { @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; } @catch (NSException *e) {} [fh closeFile]; }
+}
+static NSString *tgk_clsName(id obj) { return obj ? NSStringFromClass(object_getClass(obj)) : @"nil"; }
+// 探针：输出手势的 target/view/window 类名 + 是否处理 touch-blocker(区域截图) 相关 selector
+static NSString *tgk_probeGR(UIGestureRecognizer *gr) {
+    NSString *tc = @"?"; BOOL tbPan=NO, tbSwipe=NO, bar=NO;
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target) {
+                tc = tgk_clsName(target);
+                if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerPan:")]) tbPan = YES;
+                if ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerSwipe:")]) tbSwipe = YES;
+                if ([target respondsToSelector:NSSelectorFromString(@"handleBarGestureCommand:")]) bar = YES;
+            }
+        }
+    } @catch (NSException *e) {}
+    NSString *vc = @"?", *wc = @"?";
+    @try { UIView *v = gr.view; if (v) { vc = tgk_clsName(v); if (v.window) wc = tgk_clsName(v.window); } } @catch (NSException *e) {}
+    return [NSString stringWithFormat:@"gr=%@ tgt=%@ view=%@ win=%@ TBpan=%d TBswipe=%d Bar=%d",
+            tgk_clsName(gr), tc, vc, wc, tbPan, tbSwipe, bar];
+}
+// 手势的 target 是否处理“触摸拦截层/区域截图”的 pan/swipe。
+// 区域截图“滑到哪截哪”就靠 handleTouchBlockerPan: 这个 pan；
+// 它和浮窗拖动 pan 同属 TOJB target，但 action 不同，必须放行，否则截图一唤出就卡死。
+static BOOL isTouchBlockerGR(UIGestureRecognizer *gr) {
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target && ([target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerPan:")] ||
+                          [target respondsToSelector:NSSelectorFromString(@"handleTouchBlockerSwipe:")])) return YES;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
+// + 不是截图 UI + 不是 touch-blocker(区域截图滑动) 手势
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     if (!gestureTargetsTroll(gr)) return NO;
-    if (isSystemGestureView(view)) return NO;
-    if (isScreenshotUI(view)) return NO;
-    return YES;
+    BOOL sys  = isSystemGestureView(view);
+    BOOL shot = isScreenshotUI(view);
+    BOOL tb   = isTouchBlockerGR(gr);
+    BOOL block = !(sys || shot || tb);
+    tgk_dbg(@"PAN %@ sys=%d shot=%d tb=%d block=%d", tgk_probeGR(gr), sys, shot, tb, block);
+    return block;
 }
 
-// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层 + 不是截图 UI
+// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层 + 不是截图 UI + 不是 touch-blocker
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
     if (!gestureTargetsTroll(gr)) return NO;
-    if (isSystemGestureView(view)) return NO;
-    if (isScreenshotUI(view)) return NO;
-    return YES;
+    BOOL sys  = isSystemGestureView(view);
+    BOOL shot = isScreenshotUI(view);
+    BOOL tb   = isTouchBlockerGR(gr);
+    BOOL block = !(sys || shot || tb);
+    tgk_dbg(@"TAP %@ sys=%d shot=%d tb=%d block=%d", tgk_probeGR(gr), sys, shot, tb, block);
+    return block;
 }
 
 static void disableMatchingInView(UIView *view) {
