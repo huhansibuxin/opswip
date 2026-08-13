@@ -36,6 +36,31 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
+      - name: Inject rpath into deb
+        run: |
+          # theos 的 make package 在 staging 阶段会重新链接 dylib, 丢弃编译期 rpath.
+          # 这里对打包后的 deb 直接注入 LC_RPATH=/var/jb/Library/Frameworks, 确保 dyld 能解析
+          # @rpath/CydiaSubstrate.framework/CydiaSubstrate (ElleKit 依赖), 否则 tweak 不会被注入.
+          DEB=$(find packages -name '*.deb' | head -1)
+          echo "deb: $DEB"
+          WORK=/tmp/tgk_patch
+          rm -rf "$WORK"
+          mkdir -p "$WORK/root"
+          dpkg-deb -x "$DEB" "$WORK/root"
+          dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
+          DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib')
+          echo "dylib: $DYLIB"
+          if ! otool -l "$DYLIB" | grep -q LC_RPATH; then
+            install_name_tool -add_rpath /var/jb/Library/Frameworks "$DYLIB"
+            echo "rpath injected"
+          else
+            echo "rpath already present"
+          fi
+          rm -f "$DEB"
+          dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
+          echo "re-packed: $DEB"
+          otool -l "$DYLIB" | grep -A2 LC_RPATH || true
+
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
