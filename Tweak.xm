@@ -2,27 +2,29 @@
 #include <substrate.h>
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
-#include <unistd.h>
-#include <stdarg.h>
-#include <mach/mach.h>
 
 /*
- * TrollGestureKiller v1.0.8 —— 基于稳定版 d892a38（不崩）改造
+ * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
  *
- * 改造点（相对 d892a38）：只禁浮窗"拖动/点按"，放行区域截图手势。
- *   d892a38 原逻辑：遍历浮窗视图树，对所有 UIPan(拖动)+UITap(点按) 且 target 是
- *   TrollOpen(TOJB) 的手势置 enabled=NO。问题：区域截图的"框选"手势本质也是
- *   UIPanGestureRecognizer（action = handleTouchBlockerPan: / handleTouchBlockerSwipe:），
- *   被一并禁掉了 —— 即"截图也被禁了"。
- *   修复：在禁用判定前，先识别"区域截图手势"（action 含 TouchBlocker / Screenshot /
- *   Region / Crop / Select），直接放行；其余 UIPan+TOJB 才禁（浮窗不能移动）。
+ * 识别依据（iOS16 实测，d892a38 为稳定底座）：
+ *  - 浮窗移动/拖动手柄：target = TOJBClass014（UIPan + UITap）
+ *  - 区域截图捕获视图：target = TOJBClass046（UIPan + UITap + UIPinch 缩放）
+ *  - 浮窗功能按钮：UIButton（target = TOJBClass013）
+ *  这三者都挂在浮窗主视图（plain UIView）上、target 都是 TOJB/Troll 类，且手势类型相同
+ *  （同是 UIPan），用 view 类（只有 UIView/UIButton）或 action 名（iOS16 上 SEL 读取彻底
+ *   失效，全为非法指针）都分不出来。唯一稳定可读的识别特征是 **target 类名**
+ *  （class_getName，不受 SEL 失效影响）。
+ *  故：按 target 类名白名单放行 TOJBClass046（截图）与 UIButton（按钮），其余 TOJB 的
+ *  UIPan/UITap 才禁（浮窗不能移动、背景不误触）。
  *
  * 不崩的根因把握（来自多版实测）：
- *   - 只 disable 匹配的 UIPan/UITap，且只对匹配手势在 addGestureRecognizer: 里 return，
- *     其余照常 %orig —— 不破坏 TrollOpen 手势对象内部状态。
- *   - 不读 _targets 之外的任何内省；读 action 用 runtime ivar 偏移（iOS16 KVC 读
- *     _action 返回 nil，故改 ivar 偏移，见 86537d3）。
- *   - 开关默认 ON：装上即禁用拖动+点按，无需手动拨（区域截图已放行）。
+ *  - 只 disable 匹配的 UIPan/UITap，且只对匹配手势在 addGestureRecognizer: 里 return，
+ *    其余照常 %orig —— 不破坏 TrollOpen 手势对象内部状态。
+ *  - 绝不反引用不可信 SEL（iOS16 SEL=const char*，野指针 SEL→strstr 反引用→EXC_BAD_ACCESS
+ *    → 安全模式）。本版根本不读 action 名，只按 target 类名判定。
+ *  - 不碰「系统手势层」(UISystemGestureView / _UISystemGestureWindow) 上的手势
+ *    （TrollOpen 边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
+ *  - 开关默认 ON：装上即禁用拖动+点按，无需手动拨（区域截图已放行）。
  */
 
 // 两个独立开关（与 PreferenceLoader 的 Root.plist 保持一致）
@@ -36,9 +38,6 @@ static BOOL g_disableTap  = NO;
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
 
-// 调试日志前向声明（定义见下文，因 disableMatchingInView/isTroll* 等会前置调用）
-static void tgk_dbg(NSString *fmt, ...);
-
 // 对象自身类（含父类链）是否含 TOJB / Troll
 static BOOL isTrollClass(id obj) {
     Class c = object_getClass(obj);
@@ -50,111 +49,18 @@ static BOOL isTrollClass(id obj) {
     return NO;
 }
 
-// 读手势真实绑定的 action selector。
-// iOS16 上 gr._action / valueForKey(@"_action") 都返回 nil；真实 action 在
-// _targets[]._action 里，须用 runtime ivar 偏移读取（见 86537d3 验证，这是能读到
-// handleTouchBlockerPan: 等截图手势 action 的唯一可靠路径）。
-static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
+// 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
+static BOOL gestureTargetsClass(UIGestureRecognizer *gr, const char *name) {
     @try {
         NSArray *targets = [gr valueForKey:@"_targets"];
         for (id t in targets) {
-            Ivar iv = class_getInstanceVariable(object_getClass(t), "_action");
-            if (!iv) continue;
-            ptrdiff_t off = ivar_getOffset(iv);
-            if (off == 0 || off > 4096) continue; // 护栏：跳过可疑偏移，避免越界读
-            SEL s = *((SEL *)((char *)(__bridge void *)t + off));
-            if (s) return s;
-        }
-    } @catch (NSException *e) {}
-    return NULL;
-}
-
-// 区域截图相关视图/窗口？（视图类或所在 window 类名含这些字样则整体放行，
-// 兜底 action 名匹配不到、或 tgk_gestureAction 读不到真实 SEL 的情况）
-static BOOL isRegionScreenshotView(UIView *v) {
-    while (v) {
-        const char *n = class_getName(object_getClass(v));
-        if (n && (strstr(n, "TouchBlocker") || strstr(n, "Screenshot") ||
-                 strstr(n, "Region") || strstr(n, "Crop") || strstr(n, "Select") ||
-                 strstr(n, "Snapshot") || strstr(n, "Capture") ||
-                 strstr(n, "Editor") || strstr(n, "Annotate")))
-            return YES;
-        // 所在 window 类名含截图语义关键词 —— 截图界面通常是独立 window
-        UIWindow *w = v.window;
-        if (w) {
-            const char *wn = class_getName(object_getClass(w));
-            if (wn && (strstr(wn, "Screenshot") || strstr(wn, "Snip") ||
-                       strstr(wn, "Capture") || strstr(wn, "Region") ||
-                       strstr(wn, "Annotate") || strstr(wn, "Editor") ||
-                       strstr(wn, "Crop")))
-                return YES;
-        }
-        v = v.superview;
-    }
-    return NO;
-}
-
-// 安全取选择器名（仅调试日志用）：绝不反引用不可信的 a。
-// tgk_gestureAction 读到的 SEL 可能是野指针/垃圾，sel_getName/strstr 直接解引用会
-// EXC_BAD_ACCESS（@try 抓不住硬件错）→ SpringBoard 崩进安全模式。
-// 故：先用 vm_read_overwrite 探针安全读取 SEL 指向的字符串内容，验证像合法 selector
-// 名才返回；任何一步失败都返回字面量，绝不解引用原始指针。
-static const char *tgk_safeSelName(SEL a) {
-    if (!a) return "(null)";
-    if (a == @selector(handleTouchBlockerPan:))   return "handleTouchBlockerPan:";
-    if (a == @selector(handleTouchBlockerSwipe:))  return "handleTouchBlockerSwipe:";
-    if (a == @selector(handleTouchBlockerTap:))    return "handleTouchBlockerTap:";
-    // 探针：把 SEL 当作指向字符串的指针，用 vm_read_overwrite 安全复制到本地 buffer。
-    // vm_read_overwrite 对非法地址只返回错误码、不触发 SIGSEGV，可安全探测。
-    char buf[160];
-    memset(buf, 0, sizeof(buf));
-    vm_size_t out = 0;
-    kern_return_t kr = vm_read_overwrite(mach_task_self(),
-                                         (vm_address_t)a,
-                                         sizeof(buf) - 1,
-                                         (vm_address_t)buf, &out);
-    if (kr == KERN_SUCCESS && out > 0) {
-        buf[sizeof(buf) - 1] = '\0';
-        // 校验整段内容都像合法 selector 名（字母/数字/_/:/-），中途遇 \0 即止
-        BOOL looksValid = YES;
-        for (vm_size_t i = 0; i < out; i++) {
-            char c = buf[i];
-            if (c == '\0') break;
-            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                  (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-')) {
-                looksValid = NO;
-                break;
+            id target = [t valueForKey:@"_target"];
+            if (target) {
+                const char *cn = class_getName(object_getClass(target));
+                if (cn && strstr(cn, name)) return YES;
             }
         }
-        char c0 = buf[0];
-        if (looksValid && ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')) {
-            static char g_name[160];
-            strncpy(g_name, buf, sizeof(g_name) - 1);
-            g_name[sizeof(g_name) - 1] = '\0';
-            return g_name;
-        }
-    }
-    return "(unknown)";
-}
-
-// 区域截图手势？满足其一即放行（不禁用）：
-//   ① action 名含截图语义关键词（Screenshot/Region/TouchBlocker/Crop/Capture/Snapshot/
-//      Annotate/Snip）—— tgk_safeSelName 已安全取出真实名，这里只做安全字符串比较
-//   ② 手势所在视图类（含祖先）含 TouchBlocker/Screenshot/Region/Crop/Select/Capture 字样 —— 兜底
-// 关键：tgk_gestureAction 读到的 SEL 可能野指针，绝不能 sel_getName/strstr 反引用，
-//       否则 EXC_BAD_ACCESS（@try 抓不住硬件错）→ SpringBoard 崩进安全模式。
-static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr, UIView *view) {
-    SEL a = tgk_gestureAction(gr);
-    const char *an = tgk_safeSelName(a);
-    if (an && an != (const char *)"(null)" && an != (const char *)"(unknown)") {
-        if (strstr(an, "Screenshot") || strstr(an, "Region") ||
-            strstr(an, "TouchBlocker") || strstr(an, "Crop") ||
-            strstr(an, "Capture")    || strstr(an, "Snapshot") ||
-            strstr(an, "Annotate")   || strstr(an, "Snip")) {
-            return YES;
-        }
-    }
-    if (view && isRegionScreenshotView(view)) return YES;
+    } @catch (NSException *e) {}
     return NO;
 }
 
@@ -184,63 +90,23 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
-// 诊断用：手势 target 的类名列表（可靠，class_getName 不受 iOS16 SEL 读取失效影响）
-static NSString *tgk_targetClassNames(UIGestureRecognizer *gr) {
-    NSMutableArray *names = [NSMutableArray array];
-    @try {
-        NSArray *targets = [gr valueForKey:@"_targets"];
-        for (id t in targets) {
-            id target = [t valueForKey:@"_target"];
-            if (target) [names addObject:[NSString stringWithUTF8String:class_getName(object_getClass(target))]];
-        }
-    } @catch (NSException *e) {}
-    return [names count] ? [names componentsJoinedByString:@","] : @"(none)";
-}
-
-// 诊断用：视图向上 4 层父类链（定位手势挂在浮窗的哪个子视图上）
-static NSString *tgk_viewChain(UIView *v) {
-    NSMutableArray *a = [NSMutableArray array];
-    UIView *c = v; int i = 0;
-    while (c && i < 4) { [a addObject:[NSString stringWithUTF8String:class_getName(object_getClass(c))]]; c = c.superview; i++; }
-    return [a count] ? [a componentsJoinedByString:@"/"] : @"(nil)";
-}
-
-// 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
-static BOOL gestureTargetsClass(UIGestureRecognizer *gr, const char *name) {
-    @try {
-        NSArray *targets = [gr valueForKey:@"_targets"];
-        for (id t in targets) {
-            id target = [t valueForKey:@"_target"];
-            if (target) {
-                const char *cn = class_getName(object_getClass(target));
-                if (cn && strstr(cn, name)) return YES;
-            }
-        }
-    } @catch (NSException *e) {}
-    return NO;
-}
-
-// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
-//   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
+// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层
+//   + 截图捕获视图(TOJBClass046)放行 + 功能按钮(UIButton)放行
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
-    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮上的拖动（区域截图触发按钮的 UIPan 也挂这，禁了就起不来）
-    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;  // 放行：区域截图捕获视图（pan选框/tap截/pinch缩放），由 d892a38 行为确认其为截图
-    if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：区域截图框选
+    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮上的拖动
+    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;       // 放行：区域截图捕获视图
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
 }
 
 // 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层
-//   + 区域截图相关点按也放行
-//   + 功能按钮（UIButton 及其子类）的点击放行：区域截图等浮窗功能靠按钮 tap 触发，
-//     一刀切禁点按会把截图按钮也禁掉导致截图卡死，故按钮点击放行、只禁背景/穿透点按。
+//   + 截图捕获视图(TOJBClass046)放行 + 功能按钮(UIButton)放行
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
-    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮点击（含截图按钮）
-    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;  // 放行：区域截图捕获视图的点击
-    if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：截图相关点按
+    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮点击
+    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;       // 放行：区域截图捕获视图的点击
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
@@ -250,21 +116,6 @@ static void disableMatchingInView(UIView *view) {
     if (!view) return;
     if (!g_managedGestures) g_managedGestures = [NSHashTable weakObjectsHashTable];
     for (UIGestureRecognizer *gr in view.gestureRecognizers) {
-        if (gestureTargetsTroll(gr)) {
-            SEL a = tgk_gestureAction(gr);
-            const char *an = tgk_safeSelName(a);
-            BOOL region = isRegionScreenshotGR(gr, view);
-            BOOL blocked = (!gr.enabled) ? NO :
-                ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
-                 (g_disableTap  && isTrollTapToBlock(gr, view)));
-            UIWindow *win = [view window];
-            const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
-            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s chain=%s targets=%s win=%s",
-                    class_getName(object_getClass(gr)), an, region, blocked,
-                    gr.enabled, class_getName(object_getClass(view)),
-                    [tgk_viewChain(view) UTF8String],
-                    [tgk_targetClassNames(gr) UTF8String], wn);
-        }
         if (!gr.enabled) continue;
         if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
             (g_disableTap  && isTrollTapToBlock(gr, view))) {
@@ -315,45 +166,15 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
     return valid ? (BOOL)v : def;
 }
 
-/*
- * 调试日志（默认关闭）：仅在设备存在 /var/mobile/Library/tgk_debug_on 时写。
- * 验证用：创建该文件 -> respring -> 操作浮窗/截图 -> 把
- * /var/mobile/Library/tgk_debug.log 发我，即可看到每个 TOJB 手势的
- * action 名、是否识别为区域截图、是否被禁用，确认放行/拦截判定是否命中。
- */
-static void tgk_dbg(NSString *fmt, ...) {
-    static int g_on = -1;
-    if (g_on == -1)
-        g_on = (access("/var/mobile/Library/tgk_debug_on", F_OK) == 0) ? 1 : 0;
-    if (!g_on) return;
-    va_list ap; va_start(ap, fmt);
-    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
-    va_end(ap);
-    NSString *path = @"/var/mobile/Library/tgk_debug.log";
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
-        fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    }
-    if (fh) {
-        [fh seekToEndOfFile];
-        NSString *line = [NSString stringWithFormat:@"%@\n", s];
-        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
-        [fh closeFile];
-    }
-}
-
-// 默认 ON：装上即禁用浮动窗口的拖动+点按（区域截图手势已在判定里放行）
+// 默认 ON：装上即禁用浮动窗口的拖动+点按（区域截图已放行）
 static void reloadSettings(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
-    tgk_dbg(@"[TGK] reloadSettings drag=%d tap=%d", g_disableDrag, g_disableTap);
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.15");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -367,33 +188,12 @@ static void reloadSettings(void) {
         CFNotificationSuspensionBehaviorCoalesce);
 }
 
-/*
- * 行为：
- *  - 开关开（默认开）时：
- *    · 已存在的命中手势（含常驻、tweak 加载前加好的）→ 拨开关/启动时主动遍历全窗口树置 enabled=NO。
- *    · 新创建的手势（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不 %orig）。
- *  - 开关关时：恢复我们置过的手势。
- *  只动 UIPan(拖动)/UITap(点按)，其中区域截图手势(action 含 TouchBlocker/Screenshot 等) 不放行；
- *  不拦“系统手势层”上的手势（TrollOpen 的边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
- *  识别“属于 TrollOpen”：手势的 target 回调类是 TOJB/Troll。
- */
 %hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
         (g_disableTap  && isTrollTapToBlock(gr, self))) {
         blocked = YES;
-    }
-    // 诊断：记录【所有】动态添加手势的视图层级 + target 类（不限 TOJB），用于精准区分
-    // “浮窗移动” vs “滑开截图” 这两个同是 UIPan 的手势
-    {
-        UIWindow *win = [self window];
-        const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
-        tgk_dbg(@"[TGK][hook] gr=%s blk=%d view=%s chain=%s targets=%s win=%s",
-                class_getName(object_getClass(gr)), blocked,
-                class_getName(object_getClass(self)),
-                [tgk_viewChain(self) UTF8String],
-                [tgk_targetClassNames(gr) UTF8String], wn);
     }
     if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     %orig;
