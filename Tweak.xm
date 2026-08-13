@@ -205,11 +205,27 @@ static NSString *tgk_viewChain(UIView *v) {
     return [a count] ? [a componentsJoinedByString:@"/"] : @"(nil)";
 }
 
+// 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
+static BOOL gestureTargetsClass(UIGestureRecognizer *gr, const char *name) {
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target) {
+                const char *cn = class_getName(object_getClass(target));
+                if (cn && strstr(cn, name)) return YES;
+            }
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
 // 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
 //   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮上的拖动（区域截图触发按钮的 UIPan 也挂这，禁了就起不来）
+    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;  // 放行：区域截图捕获视图（pan选框/tap截/pinch缩放），由 d892a38 行为确认其为截图
     if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：区域截图框选
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
@@ -223,6 +239,7 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
     if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮点击（含截图按钮）
+    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;  // 放行：区域截图捕获视图的点击
     if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：截图相关点按
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
@@ -336,7 +353,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.14");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.15");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
