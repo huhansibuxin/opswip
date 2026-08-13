@@ -53,6 +53,11 @@ jobs:
           echo "dylib: $DYLIB"
           install_name_tool -change @rpath/CydiaSubstrate.framework/CydiaSubstrate /var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
           echo "changed @rpath -> absolute path"
+          # 关键: install_name_tool 会破坏 theos 原有签名, 必须在重包前重签, 否则
+          # ElleKit 在 SpringBoard 启动期(AMFI 校验)拒绝加载该 dylib(手动 Frida load 能成
+          # 是因为 Frida 绕过签名校验, 不能证明 boot 期能加载)。重签恢复有效签名。
+          ldid -S "$DYLIB"
+          echo "re-signed dylib"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"

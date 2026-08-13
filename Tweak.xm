@@ -246,6 +246,7 @@ static void reloadSettings(void) {
 }
 
 %ctor {
+    tgk_dbg(@"==== TGK_CTOR_RAN v1.0.0 (FAT+resigned) ====");
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
