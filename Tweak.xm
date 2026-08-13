@@ -1,40 +1,167 @@
 #import <UIKit/UIKit.h>
+#include <substrate.h>
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
 
 /*
- * TrollGestureKiller v1.0.4 —— 物理盖层方案 v2（彻底不碰 TrollOpenJB 任何手势对象）
+ * TrollGestureKiller v1.0.5 —— 基于稳定版 d892a38（不崩）改造
  *
- * ── v1.0.3 失败的两点根因（Frida 实测）──
- *  1) 盖层从未被贴上: tgk_coverFloatWindows 用 [UIApplication windows]/connectedScenes
- *     枚举, 漏掉了 TrollOpenJB 的 window(TrollOpen 用自己的 window 管理方式)。-> 看加载了
- *     但根本没盖层, 当然还能滑。
- *  2) 即使贴上也没用: 拖动手势 UIPanGestureRecognizer 挂在**全屏背景 UIView(430x932)** 上,
- *     不是 2pt 边框。只盖边框环拦不住"从任意背景处拖整窗"。
+ * 改造点（相对 d892a38）：只禁浮窗"拖动/点按"，放行区域截图手势。
+ *   d892a38 原逻辑：遍历浮窗视图树，对所有 UIPan(拖动)+UITap(点按) 且 target 是
+ *   TrollOpen(TOJB) 的手势置 enabled=NO。问题：区域截图的"框选"手势本质也是
+ *   UIPanGestureRecognizer（action = handleTouchBlockerPan: / handleTouchBlockerSwipe:），
+ *   被一并禁掉了 —— 即"截图也被禁了"。
+ *   修复：在禁用判定前，先识别"区域截图手势"（action 含 TouchBlocker / Screenshot /
+ *   Region / Crop / Select），直接放行；其余 UIPan+TOJB 才禁（浮窗不能移动）。
  *
- * ── v1.0.4 结构（Frida 实测确认）──
- *  TOJB window 是全屏 430x932; 内部一个全屏 UIView 挂着拖动手势(pan);
- *  真正装 app 的浮窗面板(约 270x586)是那个全屏 view 的**兄弟**(非子视图)。
- *  => 点面板(装 app)不会触发拖动; 只有点全屏背景才拖动。
- *  => 方案: 在 TOJB window 上盖全屏透明盖层, hitTest 里把全屏背景的触摸吞掉,
- *     面板/按钮/app 内容全部穿透。既不滑窗, 又照常用 app。全程不读/不改任何手势对象 -> 不崩。
- *
- * ── 可靠捕获 window ──
- *  除了 1s 兜底定时器, 额外 hook -[UIWindow makeKeyAndVisible]: TrollOpen 浮窗
- *  makeKeyAndVisible 时被我们立刻识别并盖层(类名含 TOJB/TrollOpen 且非 Screenshot)。
+ * 不崩的根因把握（来自多版实测）：
+ *   - 只 disable 匹配的 UIPan/UITap，且只对匹配手势在 addGestureRecognizer: 里 return，
+ *     其余照常 %orig —— 不破坏 TrollOpen 手势对象内部状态。
+ *   - 不读 _targets 之外的任何内省；读 action 用 runtime ivar 偏移（iOS16 KVC 读
+ *     _action 返回 nil，故改 ivar 偏移，见 86537d3）。
+ *   - 开关默认 ON：装上即禁用拖动+点按，无需手动拨（区域截图已放行）。
  */
 
-// 两个独立开关（与 PreferenceBundle 的 Root.plist 保持一致）
+// 两个独立开关（与 PreferenceLoader 的 Root.plist 保持一致）
 static NSString *const kDragKey  = @"disableFloatingSwipe"; // 禁用窗口拖动
 static NSString *const kTapKey   = @"disableFloatingTap";   // 禁用窗口点按
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
-static BOOL g_disableDrag = YES;
-static BOOL g_disableTap  = YES;
+static BOOL g_disableDrag = NO;
+static BOOL g_disableTap  = NO;
 
-static void *kOverlayKey = &kOverlayKey;
+// 我们已置 enabled=NO 的手势（拨回开关时恢复）
+static NSHashTable *g_managedGestures = nil;
 
-// 读开关：CFPreferencesGetAppBooleanValue 绕过 SpringBoard 进程内缓存, 拨开关实时生效.
+// 对象自身类（含父类链）是否含 TOJB / Troll
+static BOOL isTrollClass(id obj) {
+    Class c = object_getClass(obj);
+    while (c) {
+        const char *name = class_getName(c);
+        if (name && (strstr(name, "TOJB") || strstr(name, "Troll"))) return YES;
+        c = class_getSuperclass(c);
+    }
+    return NO;
+}
+
+// 读手势 action selector（iOS16 下 valueForKey:@"_action" 返回 nil，故用 runtime ivar 偏移）
+static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
+    Ivar iv = class_getInstanceVariable(object_getClass(gr), "_action");
+    if (!iv) return NULL;
+    ptrdiff_t off = ivar_getOffset(iv);
+    SEL s = *((SEL *)((char *)(__bridge void *)gr + off));
+    return s;
+}
+
+// 区域截图手势？action 含这些字样则放行（不禁用）：
+//   TouchBlocker  —— 框选/截图形手势（handleTouchBlockerPan:/Swipe:）
+//   Screenshot/Region/Crop/Select —— 截图相关兜底关键词
+static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr) {
+    SEL a = tgk_gestureAction(gr);
+    if (!a) return NO;
+    const char *name = sel_getName(a);
+    if (!name) return NO;
+    if (strstr(name, "TouchBlocker") ||
+        strstr(name, "Screenshot")  ||
+        strstr(name, "Region")      ||
+        strstr(name, "Crop")        ||
+        strstr(name, "Select")) return YES;
+    return NO;
+}
+
+// 手势的 target 回调对象是否是 TrollOpen（TOJB/Troll）类？
+static BOOL gestureTargetsTroll(UIGestureRecognizer *gr) {
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target && isTrollClass(target)) return YES;
+        }
+    } @catch (NSException *e) {}
+    return NO;
+}
+
+// 视图是否处在“系统手势层”（UISystemGestureView / _UISystemGestureWindow）。
+// TrollOpen 的“边缘唤出”手势 TOJBClass041 就挂在这里，必须放过后。
+static BOOL isSystemGestureView(UIView *v) {
+    if (!v) return NO;
+    const char *n = class_getName(object_getClass(v));
+    if (n && strstr(n, "UISystemGestureView")) return YES;
+    UIWindow *w = v.window;
+    if (w) {
+        const char *wn = class_getName(object_getClass(w));
+        if (wn && strstr(wn, "UISystemGestureWindow")) return YES;
+    }
+    return NO;
+}
+
+// 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
+//   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
+static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
+    if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
+    if (isRegionScreenshotGR(gr)) return NO;        // 放行：区域截图框选
+    if (!gestureTargetsTroll(gr)) return NO;
+    if (isSystemGestureView(view)) return NO;
+    return YES;
+}
+
+// 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层
+//   + 区域截图相关点按也放行
+static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
+    if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
+    if (isRegionScreenshotGR(gr)) return NO;        // 放行：截图相关点按
+    if (!gestureTargetsTroll(gr)) return NO;
+    if (isSystemGestureView(view)) return NO;
+    return YES;
+}
+
+static void disableMatchingInView(UIView *view) {
+    if (!view) return;
+    if (!g_managedGestures) g_managedGestures = [NSHashTable weakObjectsHashTable];
+    for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        if (!gr.enabled) continue;
+        if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
+            (g_disableTap  && isTrollTapToBlock(gr, view))) {
+            gr.enabled = NO;
+            [g_managedGestures addObject:gr];
+        }
+    }
+    for (UIView *sub in view.subviews) disableMatchingInView(sub);
+}
+
+static void reenableManagedGestures(void) {
+    if (!g_managedGestures) return;
+    for (UIGestureRecognizer *gr in g_managedGestures) {
+        if (gr && !gr.enabled) gr.enabled = YES;
+    }
+    [g_managedGestures removeAllObjects];
+}
+
+static void enumerateAllWindows(void (^block)(UIWindow *w)) {
+    UIApplication *app = UIApplication.sharedApplication;
+    NSMutableSet *seen = [NSMutableSet set];
+    void (^emit)(UIWindow *) = ^(UIWindow *w) {
+        if (w && ![seen containsObject:w]) { [seen addObject:w]; block(w); }
+    };
+    if ([app respondsToSelector:@selector(connectedScenes)]) {
+        for (UIScene *s in app.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) {
+                for (UIWindow *w in [(UIWindowScene *)s windows]) emit(w);
+            }
+        }
+    }
+    for (UIWindow *w in app.windows) emit(w);
+}
+
+// 拨开关/启动时：先恢复我们之前置过的所有手势，再按当前开关重新禁用。
+static void applyDisable(void) {
+    reenableManagedGestures();
+    if (g_disableDrag || g_disableTap) {
+        enumerateAllWindows(^(UIWindow *w) { disableMatchingInView(w); });
+    }
+}
+
+// 读开关：必须用 CFPreferencesGetAppBooleanValue 直接向 cfprepsd 取新鲜值。
 static BOOL tgk_bool(NSString *key, BOOL def) {
     Boolean valid = false;
     Boolean v = CFPreferencesGetAppBooleanValue((CFStringRef)key,
@@ -42,115 +169,44 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
     return valid ? (BOOL)v : def;
 }
 
-static void tgk_reloadSettings(void) {
-    g_disableDrag = tgk_bool(kDragKey, YES);  // 默认 ON
-    g_disableTap  = tgk_bool(kTapKey,  YES);  // 默认 ON
+// 默认 ON：装上即禁用浮动窗口的拖动+点按（区域截图手势已在判定里放行）
+static void reloadSettings(void) {
+    g_disableDrag = tgk_bool(kDragKey, YES);
+    g_disableTap  = tgk_bool(kTapKey,  YES);
+    applyDisable();
 }
-
-// 透明盖层: 覆盖整个浮窗 window; hitTest 中只吞"全屏背景"的触摸, 面板/app 内容穿透.
-@interface TGKShieldOverlay : UIView
-@end
-@implementation TGKShieldOverlay
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (!self.userInteractionEnabled || self.hidden || self.alpha < 0.01f) return nil;
-    UIView *win = self.superview;
-    if (win == nil) return nil;
-    // 临时隐藏自己, 让 window 报告该点"原本"会命中哪个 view(盖层不参与).
-    self.hidden = YES;
-    UIView *real = [win hitTest:point withEvent:event];
-    self.hidden = NO;
-    if (real == nil) return self;            // 命中背景空隙 -> 吞
-    if (real == win) return self;            // 直接命中 window 本身(背景) -> 吞
-    CGRect wb = win.bounds;
-    // 仅当命中"全屏背景视图"(frame 等于 window bounds)时才吞, 其余(面板/按钮/app)全放行.
-    if (CGRectEqualToRect(real.frame, wb) && CGSizeEqualToSize(real.bounds.size, wb.size))
-        return self;
-    return nil;                              // 面板/app 内容 -> 穿透
-}
-@end
-
-// 识别 TrollOpenJB 浮窗 window: 类名含 TOJB/TrollOpen, 且非 Screenshot 截图窗(截图 UI 整体放行).
-static BOOL tgk_isFloatWindow(UIWindow *w) {
-    NSString *c = NSStringFromClass([w class]);
-    NSString *up = [c uppercaseString];
-    if (!([up containsString:@"TOJB"] || [up containsString:@"TROLLOPEN"])) return NO;
-    if ([up containsString:@"SCREENSHOT"]) return NO;
-    return YES;
-}
-
-// 扫描并给浮窗 window 增/删透明盖层.
-static void tgk_coverFloatWindows(void) {
-    @autoreleasepool {
-        UIApplication *app = UIApplication.sharedApplication;
-        NSMutableSet *seen = [NSMutableSet set];
-        BOOL enabled = (g_disableDrag || g_disableTap);
-        void (^scan)(UIWindow *) = ^(UIWindow *w) {
-            if (!w || [seen containsObject:w]) return;
-            [seen addObject:w];
-            if (!tgk_isFloatWindow(w)) return;
-            UIView *existing = objc_getAssociatedObject(w, kOverlayKey);
-            if (enabled) {
-                if (!existing) {
-                    TGKShieldOverlay *ov = [[TGKShieldOverlay alloc] initWithFrame:w.bounds];
-                    ov.backgroundColor = [UIColor clearColor];
-                    ov.userInteractionEnabled = YES;
-                    ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    objc_setAssociatedObject(w, kOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    [w addSubview:ov];
-                }
-                [w bringSubviewToFront:(UIView *)objc_getAssociatedObject(w, kOverlayKey)];
-            } else {
-                if (existing) {
-                    [existing removeFromSuperview];
-                    objc_setAssociatedObject(w, kOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                }
-            }
-        };
-        if ([app respondsToSelector:@selector(connectedScenes)]) {
-            for (UIScene *s in app.connectedScenes) {
-                if ([s isKindOfClass:[UIWindowScene class]]) {
-                    for (UIWindow *w in [(UIWindowScene *)s windows]) scan(w);
-                }
-            }
-        }
-        for (UIWindow *w in app.windows) scan(w);
-    }
-}
-
-// CFNotificationCenter 回调必须用正确的 5 参数签名.
-static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, CFStringRef name, const void *object, CFDictionaryRef userInfo) {
-    tgk_reloadSettings();
-    tgk_coverFloatWindows();
-}
-
-%hook UIWindow
-// 浮窗 makeKeyAndVisible 时立刻盖层(兜底定时器之外的最可靠捕获点).
-- (void)makeKeyAndVisible {
-    %orig;
-    NSString *c = NSStringFromClass([self class]);
-    NSString *up = [c uppercaseString];
-    if (([up containsString:@"TOJB"] || [up containsString:@"TROLLOPEN"]) && ![up containsString:@"SCREENSHOT"]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            tgk_coverFloatWindows();
-        });
-    }
-}
-%end
 
 %ctor {
-    tgk_reloadSettings();
-    // 轻量定时器: 每 1s 扫描浮窗 window 并补盖(覆盖浮窗重建/重唤出场景).
-    // 本方案完全不碰 TrollOpenJB 任何手势对象, 故开机早注入(TweakInject)也不会崩.
-    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 1.0 * NSEC_PER_SEC, 0.5 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(timer, ^{
-        tgk_coverFloatWindows();
+    g_managedGestures = [NSHashTable weakObjectsHashTable];
+    reloadSettings();
+    // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        reloadSettings();
     });
-    dispatch_resume(timer);
-
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
-        tgk_settingsChanged,
+        (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
 }
+
+/*
+ * 行为：
+ *  - 开关开（默认开）时：
+ *    · 已存在的命中手势（含常驻、tweak 加载前加好的）→ 拨开关/启动时主动遍历全窗口树置 enabled=NO。
+ *    · 新创建的手势（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不 %orig）。
+ *  - 开关关时：恢复我们置过的手势。
+ *  只动 UIPan(拖动)/UITap(点按)，其中区域截图手势(action 含 TouchBlocker/Screenshot 等) 不放行；
+ *  不拦“系统手势层”上的手势（TrollOpen 的边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
+ *  识别“属于 TrollOpen”：手势的 target 回调类是 TOJB/Troll。
+ */
+%hook UIView
+- (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
+    if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
+        (g_disableTap  && isTrollTapToBlock(gr, self))) {
+        return; // 直接拦掉这个手势（覆盖浮窗重建场景）
+    }
+    %orig;
+}
+%end
