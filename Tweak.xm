@@ -188,6 +188,7 @@ static BOOL isSystemGestureView(UIView *v) {
 //   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
+    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮上的拖动（区域截图触发按钮的 UIPan 也挂这，禁了就起不来）
     if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：区域截图框选
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
@@ -312,7 +313,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.12");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.13");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
