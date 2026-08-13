@@ -36,12 +36,13 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
-      - name: Fix CydiaSubstrate load path
+      - name: Re-sign dylib (keep @rpath, single-arch)
         run: |
-          # 问题: theos 链接出 @rpath/CydiaSubstrate.framework/CydiaSubstrate, 但 ElleKit 在
-          # SpringBoard 启动早期加载 tweak 时 rpath 解析失败(手动 dlopen 能成, 启动期不加载).
-          # 根治: 把 @rpath 依赖直接改成绝对路径 /var/jb/Library/Frameworks/CydiaSubstrate.framework/...,
-          # ElleKit 启动期无需 rpath 即可加载(与 TrollOpenJB 等正常工作的 tweak 一致).
+          # 关键结论(实测): ElleKit 在 SpringBoard 启动期只加载「单架构 + @rpath 依赖」的 tweak。
+          # 双架构 FAT 或把 @rpath 改成绝对路径的版本启动期一律不加载(手动 Frida dlopen 能成
+          # 是因为 Frida 绕过启动期校验, 不能证明 boot 期能加载)。
+          # 故: 保留 theos 默认的 @rpath/CydiaSubstrate.framework/CydiaSubstrate 依赖(不 install_name_tool),
+          # 仅做 ldid -S 重签以确保有效签名。ARCHS=arm64e 保证单架构。
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
           WORK=/tmp/tgk_patch
@@ -51,19 +52,13 @@ jobs:
           dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
           DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib')
           echo "dylib: $DYLIB"
-          install_name_tool -change @rpath/CydiaSubstrate.framework/CydiaSubstrate /var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
-          echo "changed @rpath -> absolute path"
-          # 关键: install_name_tool 会破坏 theos 原有签名, 必须在重包前重签, 否则
-          # ElleKit 在 SpringBoard 启动期(AMFI 校验)拒绝加载该 dylib(手动 Frida load 能成
-          # 是因为 Frida 绕过签名校验, 不能证明 boot 期能加载)。重签恢复有效签名。
           ldid -S "$DYLIB"
-          echo "re-signed dylib"
+          echo "re-signed dylib (kept @rpath)"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
-          otool -l "$DYLIB" | grep -B1 -A1 'CydiaSubstrate' | head -6 || true
 
-      - name: Verify FAT (arm64 + arm64e)
+      - name: Verify single-arch (arm64e only, @rpath)
         run: |
           DEB=$(find packages -name '*.deb' | head -1)
           WORK=/tmp/tgk_verify
@@ -71,10 +66,10 @@ jobs:
           mkdir -p "$WORK"
           dpkg-deb -x "$DEB" "$WORK"
           DYLIB=$(find "$WORK" -name 'TrollGestureKiller.dylib')
-          echo "=== lipo -info ==="
+          echo "=== lipo -info (MUST be Non-fat / arm64e) ==="
           lipo -info "$DYLIB" || true
-          echo "=== file magic (first 4 bytes) ==="
-          xxd -l 4 "$DYLIB" || true
+          echo "=== dependency (MUST be @rpath/CydiaSubstrate...) ==="
+          otool -l "$DYLIB" 2>/dev/null | grep -A2 LC_LOAD_DYLIB | grep -i substrate || true
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
