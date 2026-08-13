@@ -150,7 +150,7 @@ static void disableMatchingInView(UIView *view) {
         if (!gr.enabled) continue;
         if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
             (g_disableTap  && isTrollTapToBlock(gr, view))) {
-            gr.enabled = NO;
+            gr.enabled = NO;        // ★ 非破坏性: 手势仍加入视图树, 仅停用, 保 TrollOpenJB 结构完整
             [g_managedGestures addObject:gr];
         }
     }
@@ -215,13 +215,45 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
     reloadSettings();
 }
 
+/*
+ * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗交互（两个独立开关，默认都开）
+ *
+ * 关键设计（v1.0.1, 修复“装 TweakInject 导致 TrollOpenJB 崩溃”）:
+ *  - addGestureRecognizer: 这个 hook 必须 ★非破坏性★：永远先 %orig 让手势正常加入视图树,
+ *    再按开关把 enabled 置 NO。绝不能再写 return 跳过 %orig —— 那会让 TrollOpenJB 构建期
+ *    的某个手势永远加不进视图, 它内部后续 valueForKey: 访问到不完整结构 → SIGBUS 崩溃。
+ *  - 该 hook 延迟 3 秒安装(%init 放在 dispatch_after 里)。TrollOpenJB 在开机早期构建浮窗,
+ *    那时 TGK 的 hook 还没生效, 所有手势正常加入; 延迟生效让 TweakInject 早加载也等同于 DYN
+ *    的晚注入行为, 从根上避开“构建期被跳过手势”的崩溃窗口。
+ *  - 初始窗口由 %ctor 里的 reloadSettings() + 3 秒后的再扫一遍覆盖; 浮窗重建(晚于 3 秒的手势
+ *    添加)由延迟安装的 hook 实时 %orig+禁用覆盖; 拨开关由 kSettingsChanged 通知触发再扫。
+ *
+ * 只动 UIPan（拖动）/ UITap（点按），不动 UILongPress；
+ * 不拦“系统手势层”上的手势（TrollOpen 的边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
+ * 识别“属于 TrollOpen”：手势的 target 回调类是 TOJB/Troll。
+ */
+%group TGKAddGR
+%hook UIView
+- (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
+    %orig;   // ★ 永远先让手势正常加入视图树(保 TrollOpenJB 内部结构完整)
+    if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
+        (g_disableTap  && isTrollTapToBlock(gr, self))) {
+        gr.enabled = NO;   // 非破坏性禁用: 手势存在但不再触发
+    }
+}
+%end
+%end
+
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    reloadSettings();
-    // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+    reloadSettings();   // 首次扫描(浮窗若已建好即禁用; 未建好则由下方延迟再扫覆盖)
+    // 延迟安装 addGestureRecognizer: hook, 避开 TrollOpenJB 构建浮窗阶段。
+    // 让 TweakInject 早期加载也等同于 DYN 的晚注入 —— 不会在构建期跳过任何手势,
+    // 从而避免 TrollOpenJB 后续 valueForKey: 访问到不完整结构而 SIGBUS 崩溃。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        reloadSettings();
+        %init(TGKAddGR);
+        reloadSettings();   // 覆盖延迟期间(前 3 秒)建好的浮窗
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
@@ -229,25 +261,3 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
 }
-
-/*
- * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗交互（两个独立开关，默认都开）
- *
- * 行为：
- * 1) 开关开时：
- *    - 已存在的命中手势（含常驻、tweak 加载前加好的）→ 拨开关/启动时主动遍历全窗口树置 enabled=NO。
- *    - 新创建的手势（浮窗重建）→ 在 addGestureRecognizer: 里直接拦截（return，不 %orig）。
- * 2) 开关关时：恢复我们置过的手势。
- * 只动 UIPan（拖动）/ UITap（点按），不动 UILongPress；
- * 不拦“系统手势层”上的手势（TrollOpen 的边缘唤出手势 TOJBClass041 挂在那里），唤出照常。
- * 识别“属于 TrollOpen”：手势的 target 回调类是 TOJB/Troll。
- */
-%hook UIView
-- (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
-    if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
-        (g_disableTap  && isTrollTapToBlock(gr, self))) {
-        return; // 直接拦掉这个手势（覆盖浮窗重建场景）
-    }
-    %orig;
-}
-%end
