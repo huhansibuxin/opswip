@@ -4,6 +4,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <mach/mach.h>
 
 /*
  * TrollGestureKiller v1.0.8 —— 基于稳定版 d892a38（不崩）改造
@@ -83,27 +84,62 @@ static BOOL isRegionScreenshotView(UIView *v) {
 }
 
 // 安全取选择器名（仅调试日志用）：绝不反引用不可信的 a。
-// tgk_gestureAction 读到的 SEL 可能是野指针，sel_getName/strstr 反引用会 EXC_BAD_ACCESS
-// （@try 抓不住硬件错）→ SpringBoard 崩进安全模式。故未知选择器一律不反引用，返回字面量。
+// tgk_gestureAction 读到的 SEL 可能是野指针/垃圾，sel_getName/strstr 直接解引用会
+// EXC_BAD_ACCESS（@try 抓不住硬件错）→ SpringBoard 崩进安全模式。
+// 故：先用 vm_read_overwrite 探针安全读取 SEL 指向的字符串内容，验证像合法 selector
+// 名才返回；任何一步失败都返回字面量，绝不解引用原始指针。
 static const char *tgk_safeSelName(SEL a) {
     if (!a) return "(null)";
     if (a == @selector(handleTouchBlockerPan:))   return "handleTouchBlockerPan:";
     if (a == @selector(handleTouchBlockerSwipe:))  return "handleTouchBlockerSwipe:";
     if (a == @selector(handleTouchBlockerTap:))    return "handleTouchBlockerTap:";
+    // 探针：把 SEL 当作指向字符串的指针，用 vm_read_overwrite 安全复制到本地 buffer。
+    // vm_read_overwrite 对非法地址只返回错误码、不触发 SIGSEGV，可安全探测。
+    char buf[160];
+    memset(buf, 0, sizeof(buf));
+    vm_size_t out = 0;
+    kern_return_t kr = vm_read_overwrite(mach_task_self(),
+                                         (vm_address_t)a,
+                                         sizeof(buf) - 1,
+                                         (vm_address_t)buf, &out);
+    if (kr == KERN_SUCCESS && out > 0) {
+        buf[sizeof(buf) - 1] = '\0';
+        // 校验整段内容都像合法 selector 名（字母/数字/_/:/-），中途遇 \0 即止
+        BOOL looksValid = YES;
+        for (vm_size_t i = 0; i < out; i++) {
+            char c = buf[i];
+            if (c == '\0') break;
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '-')) {
+                looksValid = NO;
+                break;
+            }
+        }
+        char c0 = buf[0];
+        if (looksValid && ((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || c0 == '_')) {
+            static char g_name[160];
+            strncpy(g_name, buf, sizeof(g_name) - 1);
+            g_name[sizeof(g_name) - 1] = '\0';
+            return g_name;
+        }
+    }
     return "(unknown)";
 }
 
 // 区域截图手势？满足其一即放行（不禁用）：
-//   ① action 是已知的 TouchBlocker 系列选择器（指针相等比较，绝不反引用不可信 SEL）
+//   ① action 名含截图语义关键词（Screenshot/Region/TouchBlocker/Crop/Capture/Snapshot/
+//      Annotate/Snip）—— tgk_safeSelName 已安全取出真实名，这里只做安全字符串比较
 //   ② 手势所在视图类（含祖先）含 TouchBlocker/Screenshot/Region/Crop/Select/Capture 字样 —— 兜底
 // 关键：tgk_gestureAction 读到的 SEL 可能野指针，绝不能 sel_getName/strstr 反引用，
 //       否则 EXC_BAD_ACCESS（@try 抓不住硬件错）→ SpringBoard 崩进安全模式。
 static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr, UIView *view) {
     SEL a = tgk_gestureAction(gr);
-    if (a) {
-        if (a == @selector(handleTouchBlockerPan:) ||
-            a == @selector(handleTouchBlockerSwipe:) ||
-            a == @selector(handleTouchBlockerTap:)) {
+    const char *an = tgk_safeSelName(a);
+    if (an && an != (const char *)"(null)" && an != (const char *)"(unknown)") {
+        if (strstr(an, "Screenshot") || strstr(an, "Region") ||
+            strstr(an, "TouchBlocker") || strstr(an, "Crop") ||
+            strstr(an, "Capture")    || strstr(an, "Snapshot") ||
+            strstr(an, "Annotate")   || strstr(an, "Snip")) {
             return YES;
         }
     }
@@ -168,9 +204,11 @@ static void disableMatchingInView(UIView *view) {
             BOOL blocked = (!gr.enabled) ? NO :
                 ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
                  (g_disableTap  && isTrollTapToBlock(gr, view)));
-            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s",
+            UIWindow *win = [view window];
+            const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
+            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s win=%s",
                     class_getName(object_getClass(gr)), an, region, blocked,
-                    gr.enabled, class_getName(object_getClass(view)));
+                    gr.enabled, class_getName(object_getClass(view)), wn);
         }
         if (!gr.enabled) continue;
         if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
@@ -260,7 +298,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.9");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.10");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -295,9 +333,11 @@ static void reloadSettings(void) {
     if (gestureTargetsTroll(gr)) {
         SEL a = tgk_gestureAction(gr);
         const char *an = tgk_safeSelName(a);
-        tgk_dbg(@"[TGK][hook] gr=%s action=%s block=%d view=%s",
+        UIWindow *win = [self window];
+        const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
+        tgk_dbg(@"[TGK][hook] gr=%s action=%s block=%d view=%s win=%s",
                 class_getName(object_getClass(gr)), an, blocked,
-                class_getName(object_getClass(self)));
+                class_getName(object_getClass(self)), wn);
     }
     if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     %orig;
