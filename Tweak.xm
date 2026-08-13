@@ -3,31 +3,25 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 /*
- * TrollGestureKiller v1.0.3 —— 物理盖层方案（彻底不碰 TrollOpenJB 任何手势对象）
+ * TrollGestureKiller v1.0.4 —— 物理盖层方案 v2（彻底不碰 TrollOpenJB 任何手势对象）
  *
- * ── 为什么换方案 ──
- *  v1.0.1 / v1.0.2 通过把手势对象 enabled=NO / valueForKey:@"_targets" 内省来禁用,
- *  实测都会让 SpringBoard 崩溃(SIGBUS / NSUnknownKeyException)。老板干净对照铁证:
- *  “单独 Open 不管 Inject/DYN 双份都不崩, 只有装 TGK 才崩” -> 崩 100% 是 TGK 之过。
- *  根因: TrollOpenJB 内部强依赖其手势对象的完整状态(某些手势 enabled/某个关联结构),
- *  任何 enabled=NO 改动或 KVC 内省都会让它后续遍历手势时走到错分支而崩;
- *  且 valueForKey 内省是 KVC, 闭源手势对象上可能直接触发 SIGBUS(硬件信号, @try/@catch 抓不住)。
+ * ── v1.0.3 失败的两点根因（Frida 实测）──
+ *  1) 盖层从未被贴上: tgk_coverFloatWindows 用 [UIApplication windows]/connectedScenes
+ *     枚举, 漏掉了 TrollOpenJB 的 window(TrollOpen 用自己的 window 管理方式)。-> 看加载了
+ *     但根本没盖层, 当然还能滑。
+ *  2) 即使贴上也没用: 拖动手势 UIPanGestureRecognizer 挂在**全屏背景 UIView(430x932)** 上,
+ *     不是 2pt 边框。只盖边框环拦不住"从任意背景处拖整窗"。
  *
- * ── 新方案(v1.0.3, 完全不动手势对象)──
- *  - 识别 TrollOpenJB 浮窗 window(类名含 TOJB/TrollOpen, 且非 Screenshot 截图窗)。
- *  - 在其上盖一个透明、覆盖整个浮窗的 overlay(userInteractionEnabled=YES),
- *    但 -(UIView*)hitTest:withEvent: 只在“回字形边框环”(四边各 kBorderPt 宽)内返回自身 -> 吞掉边框触摸;
- *    中心镂空区返回 nil -> 触摸穿透给下层 app(小窗内 app 手势正常) / 区域截图选框正常。
- *  - 边框手势(拖窗/缩放/边框点按)全都发生在边框环 -> 被吞 -> 浮窗不能拖动/缩放, 但浮窗与截图功能正常。
- *  - 我们全程不读/不改 TrollOpenJB 任何 UIGestureRecognizer -> 不会破坏其内部结构 -> 不再崩。
+ * ── v1.0.4 结构（Frida 实测确认）──
+ *  TOJB window 是全屏 430x932; 内部一个全屏 UIView 挂着拖动手势(pan);
+ *  真正装 app 的浮窗面板(约 270x586)是那个全屏 view 的**兄弟**(非子视图)。
+ *  => 点面板(装 app)不会触发拖动; 只有点全屏背景才拖动。
+ *  => 方案: 在 TOJB window 上盖全屏透明盖层, hitTest 里把全屏背景的触摸吞掉,
+ *     面板/按钮/app 内容全部穿透。既不滑窗, 又照常用 app。全程不读/不改任何手势对象 -> 不崩。
  *
- * ── 边框宽度 ──
- *  老板在 TrollOpenJB 里把“手势区域大小”设为最小值 0.8。14PM(@3x)截图实测黄绿描边 ≈2px ≈0.67pt,
- *  与设置值 0.8pt 吻合(0.8pt=2.4px, 取整后一致)。
- *  kBorderPt 取 2.0pt: 略宽于实测 0.67pt, 确保完全覆盖边框(0.8pt)+手指命中容差;
- *  对约 380x588pt 的浮窗只占 0.5%, 绝不吞到中心 app 内容或区域截图选框。
- *
- * 部署: Makefile INSTALL_PATH=/usr/lib/TweakInject。本方案不碰手势对象, 早注入也不崩。
+ * ── 可靠捕获 window ──
+ *  除了 1s 兜底定时器, 额外 hook -[UIWindow makeKeyAndVisible]: TrollOpen 浮窗
+ *  makeKeyAndVisible 时被我们立刻识别并盖层(类名含 TOJB/TrollOpen 且非 Screenshot)。
  */
 
 // 两个独立开关（与 PreferenceBundle 的 Root.plist 保持一致）
@@ -37,9 +31,6 @@ static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disableDrag = YES;
 static BOOL g_disableTap  = YES;
-
-// 回字形边框宽度(pt). 见文件头注释.
-static const CGFloat kBorderPt = 2.0;
 
 static void *kOverlayKey = &kOverlayKey;
 
@@ -56,22 +47,25 @@ static void tgk_reloadSettings(void) {
     g_disableTap  = tgk_bool(kTapKey,  YES);  // 默认 ON
 }
 
-// 透明盖层: 覆盖整个浮窗, 但只在四边 kBorderPt 环内吞触摸, 中心镂空穿透.
-@interface TGKBorderOverlay : UIView
+// 透明盖层: 覆盖整个浮窗 window; hitTest 中只吞"全屏背景"的触摸, 面板/app 内容穿透.
+@interface TGKShieldOverlay : UIView
 @end
-@implementation TGKBorderOverlay
-- (BOOL)pointInRing:(CGPoint)p {
-    CGRect b = self.bounds;
-    if (p.x < 0 || p.y < 0 || p.x > b.size.width || p.y > b.size.height) return NO;
-    return (p.x <= kBorderPt) ||
-           (p.x >= b.size.width  - kBorderPt) ||
-           (p.y <= kBorderPt) ||
-           (p.y >= b.size.height - kBorderPt);
-}
+@implementation TGKShieldOverlay
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (!self.userInteractionEnabled || self.hidden || self.alpha < 0.01) return nil;
-    if ([self pointInRing:point]) return self;    // 边框环: 吞掉触摸 -> 浮窗不能拖动/缩放/点按
-    return nil;                                    // 中心镂空: 穿透给下层(app 内部手势 / 区域截图选框正常)
+    if (!self.userInteractionEnabled || self.hidden || self.alpha < 0.01f) return nil;
+    UIView *win = self.superview;
+    if (win == nil) return nil;
+    // 临时隐藏自己, 让 window 报告该点"原本"会命中哪个 view(盖层不参与).
+    self.hidden = YES;
+    UIView *real = [win hitTest:point withEvent:event];
+    self.hidden = NO;
+    if (real == nil) return self;            // 命中背景空隙 -> 吞
+    if (real == win) return self;            // 直接命中 window 本身(背景) -> 吞
+    CGRect wb = win.bounds;
+    // 仅当命中"全屏背景视图"(frame 等于 window bounds)时才吞, 其余(面板/按钮/app)全放行.
+    if (CGRectEqualToRect(real.frame, wb) && CGSizeEqualToSize(real.bounds.size, wb.size))
+        return self;
+    return nil;                              // 面板/app 内容 -> 穿透
 }
 @end
 
@@ -79,46 +73,48 @@ static void tgk_reloadSettings(void) {
 static BOOL tgk_isFloatWindow(UIWindow *w) {
     NSString *c = NSStringFromClass([w class]);
     NSString *up = [c uppercaseString];
-    if (!([up containsString:@"TOJB"] || [up containsString:@"TROLLOOPEN"])) return NO;
+    if (!([up containsString:@"TOJB"] || [up containsString:@"TROLLOPEN"])) return NO;
     if ([up containsString:@"SCREENSHOT"]) return NO;
     return YES;
 }
 
-// 扫描所有浮窗 window: 按开关状态增/删透明盖层.
+// 扫描并给浮窗 window 增/删透明盖层.
 static void tgk_coverFloatWindows(void) {
-    UIApplication *app = UIApplication.sharedApplication;
-    NSMutableSet *seen = [NSMutableSet set];
-    BOOL enabled = (g_disableDrag || g_disableTap);
-    void (^scan)(UIWindow *) = ^(UIWindow *w) {
-        if (!w || [seen containsObject:w]) return;
-        [seen addObject:w];
-        if (!tgk_isFloatWindow(w)) return;
-        UIView *existing = objc_getAssociatedObject(w, kOverlayKey);
-        if (enabled) {
-            if (!existing) {
-                TGKBorderOverlay *ov = [[TGKBorderOverlay alloc] initWithFrame:w.bounds];
-                ov.backgroundColor = [UIColor clearColor];
-                ov.userInteractionEnabled = YES;
-                ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                objc_setAssociatedObject(w, kOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                [w addSubview:ov];
+    @autoreleasepool {
+        UIApplication *app = UIApplication.sharedApplication;
+        NSMutableSet *seen = [NSMutableSet set];
+        BOOL enabled = (g_disableDrag || g_disableTap);
+        void (^scan)(UIWindow *) = ^(UIWindow *w) {
+            if (!w || [seen containsObject:w]) return;
+            [seen addObject:w];
+            if (!tgk_isFloatWindow(w)) return;
+            UIView *existing = objc_getAssociatedObject(w, kOverlayKey);
+            if (enabled) {
+                if (!existing) {
+                    TGKShieldOverlay *ov = [[TGKShieldOverlay alloc] initWithFrame:w.bounds];
+                    ov.backgroundColor = [UIColor clearColor];
+                    ov.userInteractionEnabled = YES;
+                    ov.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+                    objc_setAssociatedObject(w, kOverlayKey, ov, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [w addSubview:ov];
+                }
+                [w bringSubviewToFront:(UIView *)objc_getAssociatedObject(w, kOverlayKey)];
+            } else {
+                if (existing) {
+                    [existing removeFromSuperview];
+                    objc_setAssociatedObject(w, kOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                }
             }
-            [w bringSubviewToFront:(UIView *)objc_getAssociatedObject(w, kOverlayKey)];
-        } else {
-            if (existing) {
-                [existing removeFromSuperview];
-                objc_setAssociatedObject(w, kOverlayKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        };
+        if ([app respondsToSelector:@selector(connectedScenes)]) {
+            for (UIScene *s in app.connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    for (UIWindow *w in [(UIWindowScene *)s windows]) scan(w);
+                }
             }
         }
-    };
-    if ([app respondsToSelector:@selector(connectedScenes)]) {
-        for (UIScene *s in app.connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) {
-                for (UIWindow *w in [(UIWindowScene *)s windows]) scan(w);
-            }
-        }
+        for (UIWindow *w in app.windows) scan(w);
     }
-    for (UIWindow *w in app.windows) scan(w);
 }
 
 // CFNotificationCenter 回调必须用正确的 5 参数签名.
@@ -126,6 +122,20 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
     tgk_reloadSettings();
     tgk_coverFloatWindows();
 }
+
+%hook UIWindow
+// 浮窗 makeKeyAndVisible 时立刻盖层(兜底定时器之外的最可靠捕获点).
+- (void)makeKeyAndVisible {
+    %orig;
+    NSString *c = NSStringFromClass([self class]);
+    NSString *up = [c uppercaseString];
+    if (([up containsString:@"TOJB"] || [up containsString:@"TROLLOPEN"]) && ![up containsString:@"SCREENSHOT"]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            tgk_coverFloatWindows();
+        });
+    }
+}
+%end
 
 %ctor {
     tgk_reloadSettings();
