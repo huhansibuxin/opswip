@@ -1,5 +1,8 @@
 export TARGET = iphone:clang:latest:16.0
 export ARCHS = arm64e
+# NathanLR + ElleKit 从 /var/jb/usr/lib/TweakInject/ 加载 tweak(不扫 MobileSubstrate/DynamicLibraries/)。
+# 必须把 dylib + plist 装到那里, 否则 tweak 永不加载(这是之前一直不生效的真正根因)。
+TrollGestureKiller_INSTALL_PATH = /usr/lib/TweakInject
 INSTALL_TARGET_PROCESSES = SpringBoard
 export _THEOS_PLATFORM_DPKG_DEB_COMPRESSION = gzip
 export THEOS_PACKAGE_SCHEME = rootless
@@ -11,8 +14,6 @@ TWEAK_NAME = TrollGestureKiller
 TrollGestureKiller_FILES = Tweak.xm
 TrollGestureKiller_CFLAGS = -fobjc-arc -w
 TrollGestureKiller_FRAMEWORKS = UIKit
-# 注意: theos 的 make package 在 staging 阶段会重新链接 dylib, 丢弃 LDFLAGS / after-build 钩子注入的 rpath.
-# 因此 rpath 改为在 CI 里对打包后的 deb 直接注入(build.yml 的 Inject rpath 步骤), 见该步骤.
 
 # ---- 设置入口: 纯 plist 方案(无编译 Bundle, 不依赖 Preferences.framework) ----
 # 对照 NoLockOnAC: 入口 plist 直接写 entry + items, PreferenceLoader 直接渲染开关, 100% 可靠。
