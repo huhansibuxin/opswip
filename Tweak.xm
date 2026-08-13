@@ -60,6 +60,7 @@ static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
             Ivar iv = class_getInstanceVariable(object_getClass(t), "_action");
             if (!iv) continue;
             ptrdiff_t off = ivar_getOffset(iv);
+            if (off == 0 || off > 4096) continue; // 护栏：跳过可疑偏移，避免越界读
             SEL s = *((SEL *)((char *)(__bridge void *)t + off));
             if (s) return s;
         }
@@ -81,17 +82,30 @@ static BOOL isRegionScreenshotView(UIView *v) {
     return NO;
 }
 
+// 安全取选择器名（仅调试日志用）：绝不反引用不可信的 a。
+// tgk_gestureAction 读到的 SEL 可能是野指针，sel_getName/strstr 反引用会 EXC_BAD_ACCESS
+// （@try 抓不住硬件错）→ SpringBoard 崩进安全模式。故未知选择器一律不反引用，返回字面量。
+static const char *tgk_safeSelName(SEL a) {
+    if (!a) return "(null)";
+    if (a == @selector(handleTouchBlockerPan:))   return "handleTouchBlockerPan:";
+    if (a == @selector(handleTouchBlockerSwipe:))  return "handleTouchBlockerSwipe:";
+    if (a == @selector(handleTouchBlockerTap:))    return "handleTouchBlockerTap:";
+    return "(unknown)";
+}
+
 // 区域截图手势？满足其一即放行（不禁用）：
-//   action 含 TouchBlocker/Screenshot/Region/Crop/Select/Capture —— 框选/截图形手势
-//   手势所在的视图类（含祖先）含上述字样 —— 兜底（action 不含关键词时也能放行）
+//   ① action 是已知的 TouchBlocker 系列选择器（指针相等比较，绝不反引用不可信 SEL）
+//   ② 手势所在视图类（含祖先）含 TouchBlocker/Screenshot/Region/Crop/Select/Capture 字样 —— 兜底
+// 关键：tgk_gestureAction 读到的 SEL 可能野指针，绝不能 sel_getName/strstr 反引用，
+//       否则 EXC_BAD_ACCESS（@try 抓不住硬件错）→ SpringBoard 崩进安全模式。
 static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr, UIView *view) {
     SEL a = tgk_gestureAction(gr);
     if (a) {
-        const char *name = sel_getName(a);
-        if (name && (strstr(name, "TouchBlocker") || strstr(name, "Screenshot") ||
-                     strstr(name, "Region") || strstr(name, "Crop") ||
-                     strstr(name, "Select") || strstr(name, "Capture")))
+        if (a == @selector(handleTouchBlockerPan:) ||
+            a == @selector(handleTouchBlockerSwipe:) ||
+            a == @selector(handleTouchBlockerTap:)) {
             return YES;
+        }
     }
     if (view && isRegionScreenshotView(view)) return YES;
     return NO;
@@ -149,7 +163,7 @@ static void disableMatchingInView(UIView *view) {
     for (UIGestureRecognizer *gr in view.gestureRecognizers) {
         if (gestureTargetsTroll(gr)) {
             SEL a = tgk_gestureAction(gr);
-            const char *an = a ? sel_getName(a) : "(null)";
+            const char *an = tgk_safeSelName(a);
             BOOL region = isRegionScreenshotGR(gr, view);
             BOOL blocked = (!gr.enabled) ? NO :
                 ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
@@ -246,7 +260,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.8");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.9");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -280,7 +294,7 @@ static void reloadSettings(void) {
     // 动态手势（浮窗重建/截图模式唤出时新增）也要记录判定，否则日志抓不到
     if (gestureTargetsTroll(gr)) {
         SEL a = tgk_gestureAction(gr);
-        const char *an = a ? sel_getName(a) : "(null)";
+        const char *an = tgk_safeSelName(a);
         tgk_dbg(@"[TGK][hook] gr=%s action=%s block=%d view=%s",
                 class_getName(object_getClass(gr)), an, blocked,
                 class_getName(object_getClass(self)));
