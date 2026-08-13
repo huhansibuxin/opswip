@@ -2,9 +2,11 @@
 #include <substrate.h>
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <unistd.h>
+#include <stdarg.h>
 
 /*
- * TrollGestureKiller v1.0.5 —— 基于稳定版 d892a38（不崩）改造
+ * TrollGestureKiller v1.0.6 —— 基于稳定版 d892a38（不崩）改造
  *
  * 改造点（相对 d892a38）：只禁浮窗"拖动/点按"，放行区域截图手势。
  *   d892a38 原逻辑：遍历浮窗视图树，对所有 UIPan(拖动)+UITap(点按) 且 target 是
@@ -53,19 +55,33 @@ static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
     return s;
 }
 
-// 区域截图手势？action 含这些字样则放行（不禁用）：
-//   TouchBlocker  —— 框选/截图形手势（handleTouchBlockerPan:/Swipe:）
-//   Screenshot/Region/Crop/Select —— 截图相关兜底关键词
-static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr) {
+// 区域截图相关视图？（视图类含这些字样则整体放行，兜底 action 匹配不到的情况）
+static BOOL isRegionScreenshotView(UIView *v) {
+    while (v) {
+        const char *n = class_getName(object_getClass(v));
+        if (n && (strstr(n, "TouchBlocker") || strstr(n, "Screenshot") ||
+                 strstr(n, "Region") || strstr(n, "Crop") || strstr(n, "Select") ||
+                 strstr(n, "Snapshot") || strstr(n, "Capture") ||
+                 strstr(n, "Editor") || strstr(n, "Annotate")))
+            return YES;
+        v = v.superview;
+    }
+    return NO;
+}
+
+// 区域截图手势？满足其一即放行（不禁用）：
+//   action 含 TouchBlocker/Screenshot/Region/Crop/Select/Capture —— 框选/截图形手势
+//   手势所在的视图类（含祖先）含上述字样 —— 兜底（action 不含关键词时也能放行）
+static BOOL isRegionScreenshotGR(UIGestureRecognizer *gr, UIView *view) {
     SEL a = tgk_gestureAction(gr);
-    if (!a) return NO;
-    const char *name = sel_getName(a);
-    if (!name) return NO;
-    if (strstr(name, "TouchBlocker") ||
-        strstr(name, "Screenshot")  ||
-        strstr(name, "Region")      ||
-        strstr(name, "Crop")        ||
-        strstr(name, "Select")) return YES;
+    if (a) {
+        const char *name = sel_getName(a);
+        if (name && (strstr(name, "TouchBlocker") || strstr(name, "Screenshot") ||
+                     strstr(name, "Region") || strstr(name, "Crop") ||
+                     strstr(name, "Select") || strstr(name, "Capture")))
+            return YES;
+    }
+    if (view && isRegionScreenshotView(view)) return YES;
     return NO;
 }
 
@@ -99,7 +115,7 @@ static BOOL isSystemGestureView(UIView *v) {
 //   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
-    if (isRegionScreenshotGR(gr)) return NO;        // 放行：区域截图框选
+    if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：区域截图框选
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
@@ -109,7 +125,7 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
 //   + 区域截图相关点按也放行
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
-    if (isRegionScreenshotGR(gr)) return NO;        // 放行：截图相关点按
+    if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：截图相关点按
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
@@ -119,6 +135,17 @@ static void disableMatchingInView(UIView *view) {
     if (!view) return;
     if (!g_managedGestures) g_managedGestures = [NSHashTable weakObjectsHashTable];
     for (UIGestureRecognizer *gr in view.gestureRecognizers) {
+        if (gestureTargetsTroll(gr)) {
+            SEL a = tgk_gestureAction(gr);
+            const char *an = a ? sel_getName(a) : "(null)";
+            BOOL region = isRegionScreenshotGR(gr, view);
+            BOOL blocked = (!gr.enabled) ? NO :
+                ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
+                 (g_disableTap  && isTrollTapToBlock(gr, view)));
+            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s",
+                    class_getName(object_getClass(gr)), an, region, blocked,
+                    gr.enabled, class_getName(object_getClass(view)));
+        }
         if (!gr.enabled) continue;
         if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
             (g_disableTap  && isTrollTapToBlock(gr, view))) {
@@ -169,15 +196,45 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
     return valid ? (BOOL)v : def;
 }
 
+/*
+ * 调试日志（默认关闭）：仅在设备存在 /var/mobile/Library/tgk_debug_on 时写。
+ * 验证用：创建该文件 -> respring -> 操作浮窗/截图 -> 把
+ * /var/mobile/Library/tgk_debug.log 发我，即可看到每个 TOJB 手势的
+ * action 名、是否识别为区域截图、是否被禁用，确认放行/拦截判定是否命中。
+ */
+static void tgk_dbg(NSString *fmt, ...) {
+    static int g_on = -1;
+    if (g_on == -1)
+        g_on = (access("/var/mobile/Library/tgk_debug_on", F_OK) == 0) ? 1 : 0;
+    if (!g_on) return;
+    va_list ap; va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    NSString *path = @"/var/mobile/Library/tgk_debug.log";
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [@"" writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    }
+    if (fh) {
+        [fh seekToEndOfFile];
+        NSString *line = [NSString stringWithFormat:@"%@\n", s];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    }
+}
+
 // 默认 ON：装上即禁用浮动窗口的拖动+点按（区域截图手势已在判定里放行）
 static void reloadSettings(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
+    tgk_dbg(@"[TGK] reloadSettings drag=%d tap=%d", g_disableDrag, g_disableTap);
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
+    tgk_dbg(@"[TGK] ctor loaded v1.0.6");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
