@@ -184,6 +184,27 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
+// 诊断用：手势 target 的类名列表（可靠，class_getName 不受 iOS16 SEL 读取失效影响）
+static NSString *tgk_targetClassNames(UIGestureRecognizer *gr) {
+    NSMutableArray *names = [NSMutableArray array];
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            id target = [t valueForKey:@"_target"];
+            if (target) [names addObject:[NSString stringWithUTF8String:class_getName(object_getClass(target))]];
+        }
+    } @catch (NSException *e) {}
+    return [names count] ? [names componentsJoinedByString:@","] : @"(none)";
+}
+
+// 诊断用：视图向上 4 层父类链（定位手势挂在浮窗的哪个子视图上）
+static NSString *tgk_viewChain(UIView *v) {
+    NSMutableArray *a = [NSMutableArray array];
+    UIView *c = v; int i = 0;
+    while (c && i < 4) { [a addObject:[NSString stringWithUTF8String:class_getName(object_getClass(c))]]; c = c.superview; i++; }
+    return [a count] ? [a componentsJoinedByString:@"/"] : @"(nil)";
+}
+
 // 要被禁的“拖动”：UIPan + target 是 TOJB 类 + 不在系统手势层（放过后唤出）
 //   + 不是区域截图手势（action 含 TouchBlocker/Screenshot 等 -> 放行）
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
@@ -221,9 +242,11 @@ static void disableMatchingInView(UIView *view) {
                  (g_disableTap  && isTrollTapToBlock(gr, view)));
             UIWindow *win = [view window];
             const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
-            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s win=%s",
+            tgk_dbg(@"[TGK] gr=%s action=%s region=%d block=%d enabled=%d view=%s chain=%s targets=%s win=%s",
                     class_getName(object_getClass(gr)), an, region, blocked,
-                    gr.enabled, class_getName(object_getClass(view)), wn);
+                    gr.enabled, class_getName(object_getClass(view)),
+                    [tgk_viewChain(view) UTF8String],
+                    [tgk_targetClassNames(gr) UTF8String], wn);
         }
         if (!gr.enabled) continue;
         if ((g_disableDrag && isTrollMovePanToBlock(gr, view)) ||
@@ -313,7 +336,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.13");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.14");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -344,15 +367,16 @@ static void reloadSettings(void) {
         (g_disableTap  && isTrollTapToBlock(gr, self))) {
         blocked = YES;
     }
-    // 动态手势（浮窗重建/截图模式唤出时新增）也要记录判定，否则日志抓不到
-    if (gestureTargetsTroll(gr)) {
-        SEL a = tgk_gestureAction(gr);
-        const char *an = tgk_safeSelName(a);
+    // 诊断：记录【所有】动态添加手势的视图层级 + target 类（不限 TOJB），用于精准区分
+    // “浮窗移动” vs “滑开截图” 这两个同是 UIPan 的手势
+    {
         UIWindow *win = [self window];
         const char *wn = win ? class_getName(object_getClass(win)) : "(no-window)";
-        tgk_dbg(@"[TGK][hook] gr=%s action=%s block=%d view=%s win=%s",
-                class_getName(object_getClass(gr)), an, blocked,
-                class_getName(object_getClass(self)), wn);
+        tgk_dbg(@"[TGK][hook] gr=%s blk=%d view=%s chain=%s targets=%s win=%s",
+                class_getName(object_getClass(gr)), blocked,
+                class_getName(object_getClass(self)),
+                [tgk_viewChain(self) UTF8String],
+                [tgk_targetClassNames(gr) UTF8String], wn);
     }
     if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     %orig;
