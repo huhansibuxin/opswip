@@ -1,5 +1,5 @@
 export TARGET = iphone:clang:latest:16.0
-export ARCHS = arm64e
+export ARCHS = arm64 arm64e
 INSTALL_TARGET_PROCESSES = SpringBoard
 export _THEOS_PLATFORM_DPKG_DEB_COMPRESSION = gzip
 export THEOS_PACKAGE_SCHEME = rootless
