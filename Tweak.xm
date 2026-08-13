@@ -246,14 +246,19 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    reloadSettings();   // 首次扫描(浮窗若已建好即禁用; 未建好则由下方延迟再扫覆盖)
+    // 先读开关默认值(供后续 hook 判断), 但 ★绝不★ 在加载瞬间扫窗口禁用手势。
+    g_disableDrag = tgk_bool(kDragKey, YES);
+    g_disableTap  = tgk_bool(kTapKey,  YES);
     // 延迟安装 addGestureRecognizer: hook, 避开 TrollOpenJB 构建浮窗阶段。
     // 让 TweakInject 早期加载也等同于 DYN 的晚注入 —— 不会在构建期跳过任何手势,
     // 从而避免 TrollOpenJB 后续 valueForKey: 访问到不完整结构而 SIGBUS 崩溃。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+    // 关键修复(v1.0.2): 把“安装 hook + 禁用已建好的浮窗手势”整体延迟到 6s,
+    // 确保越过 TrollOpenJB 的关键初始化窗口(首次键盘焦点更新, 约开机 1-2s)。
+    // 这样 TweakInject 早加载的 TGK 行为等同 DYN 的晚注入 -> 不再崩。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         %init(TGKAddGR);
-        reloadSettings();   // 覆盖延迟期间(前 3 秒)建好的浮窗
+        reloadSettings();   // 此时再禁用已建好的浮窗手势(晚于 TrollOpenJB 关键初始化窗口)
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
