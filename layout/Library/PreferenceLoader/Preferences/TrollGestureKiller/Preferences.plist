@@ -19,7 +19,7 @@
 			<key>label</key>
 			<string>TrollOpen 浮窗手势</string>
 			<key>footerText</key>
-			<string>开启后禁止对浮窗的交互。两个开关独立：拖动=禁拖动浮窗本身（边缘唤出不受影响）；点按=禁浮窗上的点击（含关闭按钮等）。</string>
+			<string>默认即禁用浮窗手势（无需手动开启）。两个开关独立：拖动=禁拖动浮窗本身（边缘唤出不受影响）；点按=禁浮窗上的点击（含关闭按钮等）。如需临时恢复交互，把对应开关关掉即可。</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -29,7 +29,7 @@
 			<key>key</key>
 			<string>disableFloatingSwipe</string>
 			<key>default</key>
-			<false/>
+			<true/>
 			<key>defaults</key>
 			<string>com.boss.trollgesturekiller</string>
 			<key>PostNotification</key>
@@ -43,7 +43,7 @@
 			<key>key</key>
 			<string>disableFloatingTap</string>
 			<key>default</key>
-			<false/>
+			<true/>
 			<key>defaults</key>
 			<string>com.boss.trollgesturekiller</string>
 			<key>PostNotification</key>

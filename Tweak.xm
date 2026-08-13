@@ -240,8 +240,10 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
 }
 
 static void reloadSettings(void) {
-    g_disableDrag = tgk_bool(kDragKey, NO);  // 默认 NO
-    g_disableTap  = tgk_bool(kTapKey,  NO);  // 默认 NO
+    // 默认 ON：tweak 一加载就直接禁用浮窗手势, 老板无需去设置里拨开关也能生效。
+    // 若老板想临时恢复浮窗交互, 在 iOS 设置 → TrollGestureKiller 里把开关关掉即可。
+    g_disableDrag = tgk_bool(kDragKey, YES);  // 默认 ON
+    g_disableTap  = tgk_bool(kTapKey,  YES);  // 默认 ON
     applyDisable();
 }
 
@@ -269,7 +271,7 @@ static void tgk_settingsChanged(CFNotificationCenterRef center, void *observer, 
 }
 
 /*
- * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗交互（两个独立开关，默认都关）
+ * TrollGestureKiller —— 禁用 TrollOpenJB 浮窗交互（两个独立开关，默认都开）
  *
  * 行为：
  * 1) 开关开时：
