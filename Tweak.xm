@@ -6,7 +6,7 @@
 #include <stdarg.h>
 
 /*
- * TrollGestureKiller v1.0.7 —— 基于稳定版 d892a38（不崩）改造
+ * TrollGestureKiller v1.0.8 —— 基于稳定版 d892a38（不崩）改造
  *
  * 改造点（相对 d892a38）：只禁浮窗"拖动/点按"，放行区域截图手势。
  *   d892a38 原逻辑：遍历浮窗视图树，对所有 UIPan(拖动)+UITap(点按) 且 target 是
@@ -49,13 +49,22 @@ static BOOL isTrollClass(id obj) {
     return NO;
 }
 
-// 读手势 action selector（iOS16 下 valueForKey:@"_action" 返回 nil，故用 runtime ivar 偏移）
+// 读手势真实绑定的 action selector。
+// iOS16 上 gr._action / valueForKey(@"_action") 都返回 nil；真实 action 在
+// _targets[]._action 里，须用 runtime ivar 偏移读取（见 86537d3 验证，这是能读到
+// handleTouchBlockerPan: 等截图手势 action 的唯一可靠路径）。
 static SEL tgk_gestureAction(UIGestureRecognizer *gr) {
-    Ivar iv = class_getInstanceVariable(object_getClass(gr), "_action");
-    if (!iv) return NULL;
-    ptrdiff_t off = ivar_getOffset(iv);
-    SEL s = *((SEL *)((char *)(__bridge void *)gr + off));
-    return s;
+    @try {
+        NSArray *targets = [gr valueForKey:@"_targets"];
+        for (id t in targets) {
+            Ivar iv = class_getInstanceVariable(object_getClass(t), "_action");
+            if (!iv) continue;
+            ptrdiff_t off = ivar_getOffset(iv);
+            SEL s = *((SEL *)((char *)(__bridge void *)t + off));
+            if (s) return s;
+        }
+    } @catch (NSException *e) {}
+    return NULL;
 }
 
 // 区域截图相关视图？（视图类含这些字样则整体放行，兜底 action 匹配不到的情况）
@@ -237,7 +246,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.6");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.8");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -263,10 +272,20 @@ static void reloadSettings(void) {
  */
 %hook UIView
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
+    BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
         (g_disableTap  && isTrollTapToBlock(gr, self))) {
-        return; // 直接拦掉这个手势（覆盖浮窗重建场景）
+        blocked = YES;
     }
+    // 动态手势（浮窗重建/截图模式唤出时新增）也要记录判定，否则日志抓不到
+    if (gestureTargetsTroll(gr)) {
+        SEL a = tgk_gestureAction(gr);
+        const char *an = a ? sel_getName(a) : "(null)";
+        tgk_dbg(@"[TGK][hook] gr=%s action=%s block=%d view=%s",
+                class_getName(object_getClass(gr)), an, blocked,
+                class_getName(object_getClass(self)));
+    }
+    if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     %orig;
 }
 %end
