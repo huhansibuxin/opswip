@@ -84,12 +84,19 @@ static NSString *tgk_probeGR(UIGestureRecognizer *gr) {
     return [NSString stringWithFormat:@"gr=%@ tgt=%@ act=%@ view=%@ win=%@ TBpan=%d TBswipe=%d Bar=%d ShotCtl=%d",
             tgk_clsName(gr), tc, act, vc, wc, tbPan, tbSwipe, bar, shotCtl];
 }
-// 手势是否绑定到“触摸拦截层/区域截图”的 action（handleTouchBlockerPan:/Swipe:），
-// 或 target 是截图控制器。区域截图“滑到哪截哪”就靠这个 pan；它与浮窗拖动 pan 同属一个 TOJB target
-// 对象但 action 不同, 按 action 名 + 截图控制器精确放行, 不影响浮窗拖动/点按禁用。
+// 手势是否属于“区域截图”流程, 需要放行(不被开关禁用):
+//   (a) action 精确等于 handleTouchBlockerPan:/Swipe: —— 区域截图“滑到哪截哪”的灰蒙层 pan;
+//   (b) target 是截图控制器(TOJBClass046 等) —— 截图裁剪/确认/编辑等其它手势也一并放行。
+// 注意: 必须“精确匹配 action”而非 containsString, 否则若浮窗拖动 pan 的 action 名恰好含
+// TouchBlocker 子串会被误放行, 导致“禁用拖动/点按”开关失效。浮窗拖动 pan(_activePanGesture/
+// _headerPanGesture, target=TOJBClass013/014) 既不是这两个 action, 其 target 也不是截图控制器
+// (已实测 ShotCtl=0), 故一定会被正常禁用, 不影响开关。
 static BOOL isTouchBlockerGR(UIGestureRecognizer *gr) {
     NSString *act = tgk_actionName(gr);
-    if ([act containsString:@"TouchBlocker"]) return YES;
+    if ([act isEqualToString:@"handleTouchBlockerPan:"] ||
+        [act isEqualToString:@"handleTouchBlockerSwipe:"]) {
+        return YES;
+    }
     if (isScreenshotController(tgk_firstTarget(gr))) return YES;
     return NO;
 }
