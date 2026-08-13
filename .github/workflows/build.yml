@@ -36,6 +36,32 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
+      - name: Re-sign and copy to TweakInject
+        run: |
+          # 1) theos 默认签名在 CI 环境下可能不完整, 用 ldid -S 重签确保 AMFI/ElleKit 能加载。
+          # 2) 老板设备(NathanLR + ElleKit)的 SpringBoard 实际从 /var/jb/usr/lib/TweakInject 加载 tweak,
+          #    不是标准 /var/jb/Library/MobileSubstrate/DynamicLibraries。deb 必须同时包含 TweakInject 路径。
+          DEB=$(find packages -name '*.deb' | head -1)
+          echo "deb: $DEB"
+          WORK=/tmp/tgk_pkg
+          rm -rf "$WORK"
+          mkdir -p "$WORK/root"
+          dpkg-deb -x "$DEB" "$WORK/root"
+          dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
+          DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib' | head -1)
+          PLIST=$(find "$WORK/root" -name 'TrollGestureKiller.plist' | head -1)
+          echo "dylib: $DYLIB"
+          ldid -S "$DYLIB"
+          echo "re-signed dylib"
+          DEST="$WORK/root/var/jb/usr/lib/TweakInject"
+          mkdir -p "$DEST"
+          cp -f "$DYLIB" "$DEST/TrollGestureKiller.dylib"
+          cp -f "$PLIST" "$DEST/TrollGestureKiller.plist"
+          echo "copied to TweakInject"
+          rm -f "$DEB"
+          dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
+          echo "re-packed: $DEB"
+
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
