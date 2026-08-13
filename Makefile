@@ -1,4 +1,4 @@
-export TARGET = iphone:clang:latest:15.0
+export TARGET = iphone:clang:latest:16.0
 export ARCHS = arm64e
 INSTALL_TARGET_PROCESSES = SpringBoard
 export _THEOS_PLATFORM_DPKG_DEB_COMPRESSION = gzip
@@ -11,6 +11,9 @@ TWEAK_NAME = TrollGestureKiller
 TrollGestureKiller_FILES = Tweak.xm
 TrollGestureKiller_CFLAGS = -fobjc-arc -w
 TrollGestureKiller_FRAMEWORKS = UIKit
+# rootless: dylib 链接 @rpath/CydiaSubstrate.framework/CydiaSubstrate, 必须显式设置 rpath
+# 否则 dyld 解析失败, ElleKit 直接跳过注入(现象: 文件在正确路径但 tweak 不生效)
+TrollGestureKiller_LDFLAGS = -Wl,-rpath,/var/jb/Library/Frameworks
 
 # ---- 设置入口: 纯 plist 方案(无编译 Bundle, 不依赖 Preferences.framework) ----
 # 对照 NoLockOnAC: 入口 plist 直接写 entry + items, PreferenceLoader 直接渲染开关, 100% 可靠。
