@@ -6,7 +6,7 @@
 #include <stdarg.h>
 
 /*
- * TrollGestureKiller v1.0.6 —— 基于稳定版 d892a38（不崩）改造
+ * TrollGestureKiller v1.0.7 —— 基于稳定版 d892a38（不崩）改造
  *
  * 改造点（相对 d892a38）：只禁浮窗"拖动/点按"，放行区域截图手势。
  *   d892a38 原逻辑：遍历浮窗视图树，对所有 UIPan(拖动)+UITap(点按) 且 target 是
@@ -34,6 +34,9 @@ static BOOL g_disableTap  = NO;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
+
+// 调试日志前向声明（定义见下文，因 disableMatchingInView/isTroll* 等会前置调用）
+static void tgk_dbg(NSString *fmt, ...);
 
 // 对象自身类（含父类链）是否含 TOJB / Troll
 static BOOL isTrollClass(id obj) {
