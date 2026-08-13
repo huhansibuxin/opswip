@@ -58,6 +58,19 @@ jobs:
           echo "re-packed: $DEB"
           otool -l "$DYLIB" | grep -B1 -A1 'CydiaSubstrate' | head -6 || true
 
+      - name: Verify FAT (arm64 + arm64e)
+        run: |
+          DEB=$(find packages -name '*.deb' | head -1)
+          WORK=/tmp/tgk_verify
+          rm -rf "$WORK"
+          mkdir -p "$WORK"
+          dpkg-deb -x "$DEB" "$WORK"
+          DYLIB=$(find "$WORK" -name 'TrollGestureKiller.dylib')
+          echo "=== lipo -info ==="
+          lipo -info "$DYLIB" || true
+          echo "=== file magic (first 4 bytes) ==="
+          xxd -l 4 "$DYLIB" || true
+
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
