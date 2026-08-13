@@ -196,8 +196,11 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
 
 // 要被禁的“点按”：UITap + target 是 TOJB 类 + 不在系统手势层
 //   + 区域截图相关点按也放行
+//   + 功能按钮（UIButton 及其子类）的点击放行：区域截图等浮窗功能靠按钮 tap 触发，
+//     一刀切禁点按会把截图按钮也禁掉导致截图卡死，故按钮点击放行、只禁背景/穿透点按。
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
+    if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮点击（含截图按钮）
     if (isRegionScreenshotGR(gr, view)) return NO;  // 放行：截图相关点按
     if (!gestureTargetsTroll(gr)) return NO;
     if (isSystemGestureView(view)) return NO;
@@ -309,7 +312,7 @@ static void reloadSettings(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.11");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.12");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
