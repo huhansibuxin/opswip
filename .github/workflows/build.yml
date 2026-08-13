@@ -36,11 +36,12 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
-      - name: Inject rpath into deb
+      - name: Fix CydiaSubstrate load path
         run: |
-          # theos 的 make package 在 staging 阶段会重新链接 dylib, 丢弃编译期 rpath.
-          # 这里对打包后的 deb 直接注入 LC_RPATH=/var/jb/Library/Frameworks, 确保 dyld 能解析
-          # @rpath/CydiaSubstrate.framework/CydiaSubstrate (ElleKit 依赖), 否则 tweak 不会被注入.
+          # 问题: theos 链接出 @rpath/CydiaSubstrate.framework/CydiaSubstrate, 但 ElleKit 在
+          # SpringBoard 启动早期加载 tweak 时 rpath 解析失败(手动 dlopen 能成, 启动期不加载).
+          # 根治: 把 @rpath 依赖直接改成绝对路径 /var/jb/Library/Frameworks/CydiaSubstrate.framework/...,
+          # ElleKit 启动期无需 rpath 即可加载(与 TrollOpenJB 等正常工作的 tweak 一致).
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
           WORK=/tmp/tgk_patch
@@ -50,16 +51,12 @@ jobs:
           dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
           DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib')
           echo "dylib: $DYLIB"
-          if ! otool -l "$DYLIB" | grep -q LC_RPATH; then
-            install_name_tool -add_rpath /var/jb/Library/Frameworks "$DYLIB"
-            echo "rpath injected"
-          else
-            echo "rpath already present"
-          fi
+          install_name_tool -change @rpath/CydiaSubstrate.framework/CydiaSubstrate /var/jb/Library/Frameworks/CydiaSubstrate.framework/CydiaSubstrate "$DYLIB"
+          echo "changed @rpath -> absolute path"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
-          otool -l "$DYLIB" | grep -A2 LC_RPATH || true
+          otool -l "$DYLIB" | grep -B1 -A1 'CydiaSubstrate' | head -6 || true
 
       - name: Upload deb
         uses: actions/upload-artifact@v4
