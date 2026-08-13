@@ -34,23 +34,6 @@ jobs:
           rm -rf sdks-master master.zip
 
       - name: Build
-        run: make FINALPACKAGE=1
-
-      - name: Add rpath for ElleKit CydiaSubstrate
-        run: |
-          # theos 链接出 @rpath/CydiaSubstrate.framework/CydiaSubstrate 但不会自动加 rpath,
-          # 导致 dyld 解析失败, ElleKit 跳过注入. 这里用 install_name_tool 显式加 rpath(幂等).
-          DYLIB=$(find .theos/obj -name 'TrollGestureKiller.dylib' | head -1)
-          echo "target dylib: $DYLIB"
-          if ! otool -l "$DYLIB" | grep -q LC_RPATH; then
-            install_name_tool -add_rpath /var/jb/Library/Frameworks "$DYLIB"
-            echo "rpath added"
-          else
-            echo "rpath already present, skip"
-          fi
-          otool -l "$DYLIB" | grep -A2 LC_RPATH || true
-
-      - name: Package
         run: make package FINALPACKAGE=1
 
       - name: Upload deb
