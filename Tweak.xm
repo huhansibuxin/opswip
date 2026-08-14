@@ -3,6 +3,74 @@
 #import <objc/runtime.h>
 #import <CoreFoundation/CoreFoundation.h>
 
+// ============================================================================
+// TrollOpenJB undefined-key 兜底 (Family A 崩溃修复)
+// ----------------------------------------------------------------------------
+// 根因：TrollOpenJB 在 UIScene scene:didUpdateWithDiff: 的 block 里对某个
+//   UIScene / UISceneSettings / FBSSceneSettings 对象调 valueForKey:@"坏key"]，
+//   该 key 在 iOS16.6.1 已被苹果删除 → valueForUndefinedKey: 抛
+//   NSUndefinedKeyException 且未被 try/catch 包住 → 进程崩。这既不是我们的代码，
+//   也不是 Frida / opswip / 微信。属于 TrollOpenJB 自身的版本兼容性 bug。
+// 兜底：仅在 TrollOpenJB 已加载时，给 UIScene / UISceneSettings /
+//   FBSSceneSettings / FBScene 的 valueForUndefinedKey: 套一层
+//   「返回 nil + 写日志」，让那个坏 key 不再抛异常 → 不再崩。
+//   日志落盘 /var/jb/tmp/trollopen_undefkey.log，复现后 cat 即可看到确切
+//   class+key，后续可据此收敛成只针对该 key 的精准拦截（缩窄影响面）。
+// ============================================================================
+
+static NSMutableSet *g_tgk_loggedUndefKeys = nil;
+
+static void tgk_log_undefined_key(Class cls, NSString *key) {
+    if (!g_tgk_loggedUndefKeys) g_tgk_loggedUndefKeys = [NSMutableSet set];
+    NSString *sig = [NSString stringWithFormat:@"%s::%@", class_getName(cls), key];
+    if ([g_tgk_loggedUndefKeys containsObject:sig]) return;
+    [g_tgk_loggedUndefKeys addObject:sig];
+    @try {
+        NSString *line = [NSString stringWithFormat:@"[TrollOpenGuard] key=%@ class=%s\n", key, class_getName(cls)];
+        NSString *path = @"/var/jb/tmp/trollopen_undefkey.log";
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (fh) { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; }
+    } @catch (NSException *e) {}
+}
+
+// 返回值必须为 id；undefined key 直接返回 nil（调用方 valueForKey: 拿到 nil，安全）。
+// 注意：此函数签名与 valueForUndefinedKey: 一致 (id, SEL, NSString*)。
+static id tgk_valueForUndefinedKey_guard(id self, SEL _cmd, NSString *key) {
+    tgk_log_undefined_key(object_getClass(self), key);
+    return nil;
+}
+
+// 安全 swizzle：只改目标类「自身」的方法表，绝不动 NSObject 的共享 Method
+// （否则会连 NSObject 一起改，波及全部类）。
+static void tgk_guard_undefined_key_on_class(Class cls) {
+    if (!cls) return;
+    SEL sel = @selector(valueForUndefinedKey:);
+    Method existing = NULL;
+    unsigned int count = 0;
+    Method *list = class_copyMethodList(cls, &count);
+    for (unsigned int i = 0; i < count; i++) {
+        if (sel_isEqual(method_getName(list[i]), sel)) { existing = list[i]; break; }
+    }
+    free(list);
+    if (existing) {
+        method_setImplementation(existing, (IMP)tgk_valueForUndefinedKey_guard);
+    } else {
+        Method m = class_getInstanceMethod([NSObject class], sel);
+        if (m) class_addMethod(cls, sel, (IMP)tgk_valueForUndefinedKey_guard, method_getTypeEncoding(m));
+    }
+}
+
+static void tgk_install_trollopen_undefined_key_guard(void) {
+    // 仅在 TrollOpenJB 真的加载时才装，避免无谓改变 scene settings 行为。
+    if (!objc_getClass("TOJBClass012")) return;
+    tgk_guard_undefined_key_on_class(objc_getClass("UIScene"));
+    tgk_guard_undefined_key_on_class(objc_getClass("UISceneSettings"));
+    tgk_guard_undefined_key_on_class(objc_getClass("FBSSceneSettings"));
+    tgk_guard_undefined_key_on_class(objc_getClass("FBScene"));
+}
+
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
  *
@@ -176,6 +244,8 @@ static void reloadSettings(void) {
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     reloadSettings();
+    // TrollOpenJB undefined-key 崩溃兜底（Family A）：装上即生效，与手势禁用无关
+    tgk_install_trollopen_undefined_key_guard();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
