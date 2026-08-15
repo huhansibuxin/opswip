@@ -57,6 +57,16 @@ static BOOL      g_wxAutoClose = YES;
 static BOOL      g_wxKillMode  = NO;
 static int       g_wxGen       = 0;   // 计时代际令牌：每次触发/取消 +1，作废旧的待触发计时
 
+// 分屏触发相关的运行时跟踪（见下方"触发器② 窗口出现"）：
+//   - g_wxPersistentTOJB：tweak 加载时已可见的 TOJB 窗口（常驻控制窗等），排除误伤
+//   - g_wxVisibleTOJB：当前可见的 TOJB 窗口（跟踪 show/hide 边沿）
+//   - g_wxTargetWindow：窗口触发器记录到的"具体分屏窗口"，关闭时精准最小化它
+//   - g_wxWindowTriggerReady：2s 快照完成后才允许窗口触发（避免加载早期误触发）
+static NSHashTable *g_wxPersistentTOJB   = nil;
+static NSHashTable *g_wxVisibleTOJB      = nil;
+static __weak UIWindow *g_wxTargetWindow = nil;
+static BOOL      g_wxWindowTriggerReady  = NO;
+
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
 
@@ -208,7 +218,14 @@ static BOOL isSystemGestureView(UIView *v) {
     return NO;
 }
 
-// 诊断用：手势 target 的类名列表（可靠，class_getName 不受 iOS16 SEL 读取失效影响）
+// 该窗口类名是否为"区域截图/裁剪"类浮窗（按类名白名单，绝不反引用野指针）。
+// 用于分屏触发器排除：截图浮窗也是 TOJB，但不能被我们的 3s 自动关闭误伤。
+static BOOL isRegionScreenshotWindowClass(const char *cn) {
+    if (!cn) return NO;
+    return strstr(cn, "Screenshot") || strstr(cn, "Snip")    || strstr(cn, "Capture") ||
+           strstr(cn, "Region")     || strstr(cn, "Annotate")|| strstr(cn, "Editor")  ||
+           strstr(cn, "Crop")       || strstr(cn, "TouchBlocker") || strstr(cn, "Select");
+}
 static NSString *tgk_targetClassNames(UIGestureRecognizer *gr) {
     NSMutableArray *names = [NSMutableArray array];
     @try {
@@ -379,7 +396,17 @@ static void reloadSettings(void) {
 }
 
 // ===================== 微信输入法分屏自动关闭（新功能，独立于手势逻辑） =====================
-// 触发：SBApplication(com.tencent.wetype) 被激活（即 TrollOpen 把它跳进分屏）时，
+// 触发（双保险，不依赖"wetype 主程序必须 activate"这个脆弱前提，v1.0.21 改）：
+//   旧版只钩 SBApplication setActivated:，但 iOS16 上 App 前后台走 SBApplicationProcessState
+//   （_noteProcess:didChangeToState:），setActivated: 基本不被调用 → 触发器一次没命中 → 全模式失效。
+//   且 TrollOpen 的"跳转分屏"很可能是它自己画的 TOJB 浮动窗，wetype 主程序根本不 activate。
+//   → 现改为直接检测分屏浮窗本身：
+//     触发器①（窗口出现，主）：SpringBoard 钩 UIWindow setHidden:，当"新建的、非截图类的 TOJB
+//       浮动窗由隐藏变可见"时（=TrollOpen 把分屏画出来了），记录该具体窗口并调度 3s 关闭。
+//       完全绕过 SBApplication，无论 wetype 主程序是否激活都能命中。常驻控制窗加载时快照排除，
+//       截图浮窗按类名排除，避免误伤。
+//     触发器②（激活，兜底）：setActivated:/_setActivated:/setForeground:/_setForeground: 一起钩，
+//       万一 wetype 真以主程序形式前台了也能接住。
 //   延迟 kWxDelay 秒（让语音初始化完）再关闭分屏，等价“全屏跳转只生效一次”，
 //   避免 TrollOpen 自带“回调关闭”1~2s 太短导致语音未初始化→下次又重跳的死循环。
 // 关闭方式（设置 wxCloseMode 切换）：
@@ -429,10 +456,13 @@ static void tgk_scheduleWxClose(void) {
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         __block BOOL done = NO;
-        enumerateAllWindows(^(UIWindow *w) {
+        // 尝试关闭"窗口触发器记录到的具体分屏窗口"（最精准，不会误关别的控制窗）
+        UIWindow *tw = g_wxTargetWindow;   // 读弱引用并强持有本作用域
+        void (^tryClose)(UIWindow *) = ^(UIWindow *w) {
             if (done) return;
             const char *cn = class_getName(object_getClass(w));
-            if (cn && strstr(cn, "TOJB")) {   // TrollOpen 浮窗
+            // 只动 TrollOpen 浮窗；截图/裁剪类浮窗排除（绝不误伤区域截图）
+            if (cn && strstr(cn, "TOJB") && !isRegionScreenshotWindowClass(cn)) {
                 // 只用 minimize（保留进程=划后台、分屏收起）；不用 close（可能 terminate 主程序）
                 if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
                     ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
@@ -440,10 +470,15 @@ static void tgk_closeWxViaTrollOpen(void) {
                     tgk_dbg(@"[TGK][wx] A minimized TOJB window %s (process kept)", cn);
                 }
             }
-        });
+        };
+        if (tw) tryClose(tw);
+        // 兜底：具体窗口已不在，则扫描可见 TOJB 浮窗（非截图类）关闭第一个
+        if (!done) {
+            enumerateAllWindows(^(UIWindow *w) { tryClose(w); });
+        }
         // 双保险：无论浮窗是否收起，确保微信输入法主程序退到后台、进程保留（核心诉求）
         tgk_wxSuspendApp();
-        if (!done) tgk_dbg(@"[TGK][wx] A: no TOJB window, but suspended app anyway");
+        if (!done) tgk_dbg(@"[TGK][wx] A: no TOJB window minimized, but suspended app anyway");
     } @catch (NSException *e) {
         // 异常也绝不杀：只记录，保住进程。
         tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
@@ -477,12 +512,23 @@ static void tgk_wxSuspendApp(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.20");
+    // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
+    g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
+    g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
+    tgk_dbg(@"[TGK] ctor loaded v1.0.21");
     reloadSettings();
-    // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
+    // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
+    // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         reloadSettings();
+        enumerateAllWindows(^(UIWindow *w) {
+            const char *cn = class_getName(object_getClass(w));
+            if (cn && strstr(cn, "TOJB")) [g_wxPersistentTOJB addObject:w];
+        });
+        g_wxWindowTriggerReady = YES;
+        tgk_dbg(@"[TGK][wx] window trigger armed; persistent TOJB snapshots=%lu",
+                (unsigned long)g_wxPersistentTOJB.count);
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
@@ -525,25 +571,76 @@ static void tgk_wxSuspendApp(void) {
 %end
 
 /*
- * 微信输入法（com.tencent.wetype）分屏自动关闭触发器。
- * TrollOpen 的“跳转分屏”会把微信输入法作为浮窗/分屏前台激活，SBApplication 的
- * setActivated: 会随之触发。我们据此安排 3 秒延迟关闭（见上方 tgk_scheduleWxClose）。
- *   - 激活(arg1=YES)：调度一次延迟关闭（若 3s 内再次激活则重设计时）
- *   - 失活(arg1=NO)：取消待触发的关闭（用户已切走，不必再关）
- * 不动任何手势逻辑；纯增量监听。
+ * 微信输入法（com.tencent.wetype）分屏自动关闭 —— 触发器②（激活，兜底）。
+ * iOS16 上 App 前后台状态走 SBApplicationProcessState，老的 setActivated: 多半不被调用，
+ * 故把常见候选 setter 全钩上（不存在的方法 Logos 静默不挂、不崩），任一命中即处理：
+ *   - wetype 变前台/激活：调度一次延迟关闭（3s 内再次激活则重设计时）
+ *   - wetype 变后台/失活：取消待触发的关闭
+ * 主触发器是下方的 UIWindow 出现钩（见 trigger ① 注释），本钩仅作兜底。
  */
-%hook SBApplication
-- (void)setActivated:(BOOL)arg1 {
-    NSString *bid = [self bundleIdentifier];
+static void tgk_wxAppActivation(NSString *bid, BOOL active) {
     if (bid && [bid isEqualToString:kWxBundle]) {
-        if (arg1) {
-            tgk_dbg(@"[TGK][wx] %@ activated -> schedule", bid);
+        if (active) {
+            tgk_dbg(@"[TGK][wx] trigger=activation %@ active -> schedule", bid);
             tgk_scheduleWxClose();
         } else {
-            tgk_dbg(@"[TGK][wx] %@ deactivated -> cancel", bid);
+            tgk_dbg(@"[TGK][wx] trigger=activation %@ inactive -> cancel", bid);
             tgk_cancelWxClose();
         }
     }
+}
+
+/*
+ * 触发器①（窗口出现，主）的核心判定，供 setHidden:/makeKeyAndVisible 两条路径共用。
+ * 一个"新建的、非截图类的 TOJB 浮动窗"变可见 = TrollOpen 把分屏画出来了：
+ *   记录该具体窗口(g_wxTargetWindow)并调度 3s 关闭；变隐藏则取消。
+ *   - 常驻控制窗在加载时快照进 g_wxPersistentTOJB，排除误伤；
+ *   - 截图/裁剪类浮窗按类名排除，绝不误伤区域截图；
+ *   - g_wxWindowTriggerReady 在加载 2s 快照完成后才置 YES，避免加载早期误触发。
+ */
+static void tgk_wxWindowBecameVisible(UIWindow *w) {
+    if (!g_wxWindowTriggerReady) return;
+    const char *cn = class_getName(object_getClass(w));
+    if (cn && strstr(cn, "TOJB") &&
+        ![g_wxPersistentTOJB containsObject:w] && !isRegionScreenshotWindowClass(cn)) {
+        [g_wxVisibleTOJB addObject:w];
+        g_wxTargetWindow = w;   // 记录具体分屏窗口，供精准关闭
+        tgk_dbg(@"[TGK][wx] trigger=window shown %s -> schedule", cn);
+        tgk_scheduleWxClose();
+    }
+}
+static void tgk_wxWindowBecameHidden(UIWindow *w) {
+    if (!g_wxWindowTriggerReady) return;
+    if ([g_wxVisibleTOJB containsObject:w]) {
+        [g_wxVisibleTOJB removeObject:w];
+        const char *cn = class_getName(object_getClass(w));
+        if (g_wxTargetWindow == w) g_wxTargetWindow = nil;
+        tgk_dbg(@"[TGK][wx] trigger=window hidden %s -> cancel", cn);
+        tgk_cancelWxClose();
+    }
+}
+
+%hook SBApplication
+- (void)setActivated:(BOOL)arg1  { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
+- (void)_setActivated:(BOOL)arg1 { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
+- (void)setForeground:(BOOL)arg1 { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
+- (void)_setForeground:(BOOL)arg1{ tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
+%end
+
+/*
+ * 微信输入法分屏自动关闭 —— 触发器①（窗口出现，主）。
+ * 直接检测 TrollOpen 把分屏画出来的瞬间：SpringBoard 里 TrollOpen 的浮动窗是类名含 TOJB 的
+ * UIWindow。分屏浮窗可能经由 setHidden:NO 或 makeKeyAndVisible 显示，两条路径都钩，避免漏掉。
+ * 这条完全绕过 SBApplication，无论 wetype 主程序是否"激活"都能命中分屏。
+ */
+%hook UIWindow
+- (void)setHidden:(BOOL)arg1 {
+    if (!arg1) tgk_wxWindowBecameVisible(self);
+    else       tgk_wxWindowBecameHidden(self);
+    %orig;
+}
+- (void)makeKeyAndVisible {
+    tgk_wxWindowBecameVisible(self);
     %orig;
 }
 %end
