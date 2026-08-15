@@ -581,8 +581,9 @@ static BOOL tgk_windowBundleIsWetype(UIWindow *w) {
     return NO;
 }
 
-// 兜底：扫描所有 TOJB* 类，找既响应关闭方法、又归属 wetype、且能通过单例访问器取到实例的管理器。
-// 仅当 manager 的 bundle 确认是 wetype 才返回，绝不误关其它 App 的分屏浮窗。
+// 兜底：扫描所有 TOJB* 类，找响应关闭方法、且能通过单例访问器取到实例的管理器。
+// 两遍：第一遍只认归属 wetype（splitBundleID 等确认）；若拿不到 bundle，第二遍退化为
+// "任意 TOJB 浮窗管理器单例"（关掉当前可见浮窗）。用户主场景是 wetype 单浮窗，退化也能关掉。
 static id tgk_findTrollOpenManagerWetype(void) {
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return nil;
@@ -595,8 +596,8 @@ static id tgk_findTrollOpenManagerWetype(void) {
                      @"sharedFloatingController", @"defaultFloatingController", @"sharedController",
                      @"defaultController", @"mainFloatingController", @"sharedFloatingWindowController",
                      @"sharedFloatingWindow", @"defaultFloatingWindow", @"floatingController"];
-    id found = nil;
-    for (int i = 0; i < n && !found; i++) {
+    id foundWetype = nil, foundAny = nil;
+    for (int i = 0; i < n; i++) {
         Class c = buf[i];
         if (!c || class_isMetaClass(c)) continue;
         const char *nm = class_getName(c);
@@ -608,14 +609,18 @@ static id tgk_findTrollOpenManagerWetype(void) {
             SEL as = NSSelectorFromString(an);
             if (mc && class_respondsToSelector(mc, as)) {
                 id inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
-                if (inst && [inst respondsToSelector:cs] && tgk_objBundleIsWetype(inst)) {
-                    found = inst; break;
+                if (inst && [inst respondsToSelector:cs]) {
+                    if (!foundAny) foundAny = inst;
+                    if (!foundWetype && tgk_objBundleIsWetype(inst)) foundWetype = inst;
+                    break;
                 }
             }
         }
     }
     free(buf);
-    return found;
+    if (foundWetype) { tgk_dbg(@"[TGK][wx] manager-scan: found wetype manager"); return foundWetype; }
+    if (foundAny)    { tgk_dbg(@"[TGK][wx] manager-scan: no wetype bundle, use any floating manager"); return foundAny; }
+    return nil;
 }
 
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
@@ -838,6 +843,28 @@ static void tgk_hookTrollOpenOpen(void) {
             }
         }
     }
+    // toj_showWithBundleID:skipOnlineLimitClose: 未必在 TOJB 命名的类上（可能在其它 TrollOpen 类）。
+    // 单独对“所有类”扫描这一条，确保语音分屏的真实打开入口被钩住（实测只扫 TOJB* 会漏掉）。
+    SEL tojSel = NSSelectorFromString(@"toj_showWithBundleID:skipOnlineLimitClose:");
+    {
+        int n2 = objc_getClassList(NULL, 0);
+        if (n2 > 0) {
+            Class *b2 = (Class *)malloc(n2 * sizeof(Class));
+            if (b2) {
+                objc_getClassList(b2, n2);
+                for (int i = 0; i < n2; i++) {
+                    Class c = b2[i];
+                    if (!c || class_isMetaClass(c)) continue;
+                    if (class_respondsToSelector(c, tojSel)) {
+                        tgk_hookOpenSelOn(c, tojSel);
+                        hooked++;
+                        tgk_dbg(@"[TGK][wx] hooked open(ALL) %s toj_showWithBundleID:", class_getName(c));
+                    }
+                }
+                free(b2);
+            }
+        }
+    }
     free(buf);
     tgk_dbg(@"[TGK][wx] open-hook scan done, hooked=%d", hooked);
 }
@@ -847,7 +874,7 @@ static void tgk_hookTrollOpenOpen(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.26");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.27");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
@@ -949,15 +976,14 @@ static void tgk_wxWindowBecameVisible(UIWindow *w) {
     const char *cn = class_getName(object_getClass(w));
     if (cn && tgk_isTrollOpenWindowClass(cn) &&
         ![g_wxPersistentTOJB containsObject:w] && !isRegionScreenshotWindowClass(cn)) {
-        // 仅当能确认该浮窗归属微信输入法才调度自动关闭，避免误关其它 App 的分屏。
-        // 拿不到 bundle 时交回打开钩（携带 bundle 参数）去判定，不在窗口触发器侧误关。
-        if (!tgk_windowBundleIsWetype(w)) {
-            tgk_dbg(@"[TGK][wx] window shown %s but bundle != wetype (skip window-trigger)", cn);
-            return;
-        }
+        // 注意：bundle 过滤放到"关闭时"（路径②按 splitBundleID 找归属 wetype 的管理器单例，
+        // 路径①用打开钩捕获的 wetype 管理器），触发器侧不再因拿不到 bundle 而放弃调度——
+        // 否则浮窗永远关不掉（实测 v1.0.26 就因这里跳过导致 fire close 从不触发）。
+        // 这里仅记录 bundle 探测结果用于诊断。
+        BOOL wetypeWin = tgk_windowBundleIsWetype(w);
         [g_wxVisibleTOJB addObject:w];
         g_wxTargetWindow = w;   // 记录具体分屏窗口，供精准关闭
-        tgk_dbg(@"[TGK][wx] trigger=window shown %s -> schedule", cn);
+        tgk_dbg(@"[TGK][wx] trigger=window shown %s (wetypeGuess=%d) -> schedule", cn, wetypeWin);
         tgk_scheduleWxClose();
     }
 }
