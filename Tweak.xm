@@ -387,8 +387,11 @@ static void reloadSettings(void) {
 //   下次点语音按钮才不会重新跳分屏。因此两种模式都**只划后台、绝不杀进程**。
 //   A=NO：复用 TrollOpen 自身关闭机制（找到 TOJB 浮窗对象，优先 minimize 保留进程，
 //         其次 close）。分屏收起、进程保留。
-//   B=YES：模拟手动划后台——从 SpringBoard 侧对微信输入法 SBApplication 调 suspend，
-//         仅收起到后台、进程保留，绝不 kill。
+//   B=YES：模拟手动"上滑/按 Home 切后台"——从 SpringBoard 侧对微信输入法 SBApplication
+//         调 suspend。经检索确认：suspend = 把 App 送进后台(Background/Suspended)、
+//         进程与内存状态都保留(再打开仍是原页面)，等价于手动上滑回主屏/按 Home，
+//         **绝不是杀进程**。注意区分：多任务卡片上滑松手 / killForSafety / kill(pid)
+//         = 杀进程(Not Running)，会丢掉语音初始化，导致下次又重跳 —— 严禁使用。
 
 static void tgk_closeWxViaTrollOpen(void);  // 前向声明
 static void tgk_wxSuspendApp(void);         // 前向声明（B：划后台，不杀）
@@ -451,8 +454,9 @@ static void tgk_closeWxViaTrollOpen(void) {
     }
 }
 
-// B：模拟手动划后台——从 SpringBoard 侧对微信输入法 SBApplication 调 suspend，
-//   仅收起到后台、进程保留。绝不 kill（杀进程会丢掉语音初始化，导致下次又重跳）。
+// B：模拟手动"上滑/按 Home 切后台"（经检索确认的标准做法）。
+//   对微信输入法 SBApplication 调 suspend —— 送进后台、进程保留。
+//   唯一动作、绝不 kill。杀进程会丢掉语音初始化 → 下次又重跳，严禁。
 static void tgk_wxSuspendApp(void) {
     @try {
         Class C = %c(SBApplicationController);   // 运行时取类，无链接依赖
@@ -477,7 +481,7 @@ static void tgk_wxSuspendApp(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.18");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.19");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
