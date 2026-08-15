@@ -470,8 +470,16 @@ static void tgk_cancelWxClose(void) {
 static void tgk_fireWxClose(void) {
     if (!g_wxAutoClose) return;
     tgk_dbg(@"[TGK][wx] fire close suspendMode=%d", g_wxKillMode);
+    // 用户硬指标：必须真正收起分屏浮窗。无论 wxCloseMode 设什么，关浮窗这一步都做——
+    // 旧逻辑 mode=B(g_wxKillMode=1) 时只划后台、不关窗，正是长期“关不掉分屏”的死因
+    // （日志 suspendMode=1 跳过 tgk_closeWxViaTrollOpen，浮窗永远收不起来；
+    //  根因是设备偏好文件里 wxCloseMode 被误设成 1=Mode B）。
+    // 关浮窗用 TrollOpen 自己的收起方法（closeWindowWithoutTerminatingProcessImmediately），
+    // 内部会把 wetype 干净退后台并保留进程，与全屏 callback 关闭同一套逻辑，绝不杀。
+    tgk_closeWxViaTrollOpen();
+    // 双保险（可选）：若开了“额外划后台”模式，再补一刀把 wetype 主程序退后台；
+    // iOS16 无 suspend selector 时会失败，不影响关浮窗，不打紧。
     if (g_wxKillMode) tgk_wxBackgroundWetype();
-    else              tgk_closeWxViaTrollOpen();
 }
 
 // 安排一次延迟关闭（每次激活都重设，3s 从最后一次激活算起）
@@ -874,7 +882,7 @@ static void tgk_hookTrollOpenOpen(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.27");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.28");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
