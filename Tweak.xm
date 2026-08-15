@@ -924,8 +924,10 @@ static id tgk_findTrollOpenCloseManager(void) {
     }
     if (bestLinked) { tgk_dbg(@"[TGK][wx] mgr: use linked-to-window %s", class_getName(object_getClass(bestLinked))); return bestLinked; }
     if (bestWetype) { tgk_dbg(@"[TGK][wx] mgr: use wetype %s", class_getName(object_getClass(bestWetype))); return bestWetype; }
-    if (bestTroll)  { tgk_dbg(@"[TGK][wx] mgr: use trollish %s", class_getName(object_getClass(bestTroll))); return bestTroll; }
-    if (bestAny)    { tgk_dbg(@"[TGK][wx] mgr: use any %s", class_getName(object_getClass(bestAny))); return bestAny; }
+    // v1.0.37：只关 wetype，绝不回退到 bestTroll/bestAny（它们可能是微信/抖音的浮窗管理器，会误关其它 App 分屏）。
+    // 链接到 wetype 窗口或 bundle 属 wetype 时才是 wetype 管理器；否则安全返回 nil，由前面已限定到
+    // tgkWxWin(=TOJBClass022) 的 ②/②b 深度/子视图扫描完成关闭。
+    tgk_dbg(@"[TGK][wx] mgr: no wetype-linked/wetype manager -> nil (safe; leave other apps' splits alone)");
     return nil;
 }
 
@@ -981,7 +983,8 @@ static id tgk_findMinimizeTarget(void) {
     }
     if (bestLinked) { tgk_dbg(@"[TGK][wx] min: use linked %s", class_getName(object_getClass(bestLinked))); return bestLinked; }
     if (bestWetype) { tgk_dbg(@"[TGK][wx] min: use wetype %s", class_getName(object_getClass(bestWetype))); return bestWetype; }
-    if (bestAny)    { tgk_dbg(@"[TGK][wx] min: use any %s", class_getName(object_getClass(bestAny))); return bestAny; }
+    // v1.0.37：只收起 wetype，绝不回退到 bestAny（可能是其它 App 的浮窗管理器，会误收起）。
+    tgk_dbg(@"[TGK][wx] min: no wetype-linked/wetype minimize target -> nil (safe)");
     return nil;
 }
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
