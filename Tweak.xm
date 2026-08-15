@@ -478,12 +478,11 @@ static void tgk_fireWxClose(void) {
     // 旧逻辑 mode=B(g_wxKillMode=1) 时只划后台、不关窗，正是长期“关不掉分屏”的死因
     // （日志 suspendMode=1 跳过 tgk_closeWxViaTrollOpen，浮窗永远收不起来；
     //  根因是设备偏好文件里 wxCloseMode 被误设成 1=Mode B）。
-    // 关浮窗用 TrollOpen 自己的收起方法（closeWindowWithoutTerminatingProcessImmediately），
-    // 内部会把 wetype 干净退后台并保留进程，与全屏 callback 关闭同一套逻辑，绝不杀。
+    // 关浮窗用 TrollOpen 自己的收起方法，但【保活优先】：优先 minimizeCurrentFloatingWindow
+    // （收起到迷你场景，wetype 进程+CPU 保留，等同 TrollOpen 自带“自动消失”，下次语音不重弹）；
+    // 仅在目标不响应 minimize 时才兜底 closeWindow...Immediately。绝不主动把 wetype 退后台——
+    // 退后台会让 iOS 挂起 wetype→CPU 停→下次语音冷启动重弹分屏（实测坑），故下面不再调 background。
     tgk_closeWxViaTrollOpen();
-    // 双保险（可选）：若开了“额外划后台”模式，再补一刀把 wetype 主程序退后台；
-    // iOS16 无 suspend selector 时会失败，不影响关浮窗，不打紧。
-    if (g_wxKillMode) tgk_wxBackgroundWetype();
 }
 
 // 安排一次延迟关闭（每次激活都重设，3s 从最后一次激活算起）
@@ -512,8 +511,9 @@ static void tgk_scheduleWxClose(void) {
 static SEL tgk_closeSelArr[3] = {0};
 static SEL *tgk_closeSels(void) {
     if (!tgk_closeSelArr[0]) {
-        tgk_closeSelArr[0] = @selector(closeWindowWithoutTerminatingProcessImmediately);
-        tgk_closeSelArr[1] = @selector(minimizeCurrentFloatingWindow);
+        // 保活优先（同 tgk_bestCloseSel）：先 minimize 收起迷你场景保留进程，再兜底整窗关闭
+        tgk_closeSelArr[0] = @selector(minimizeCurrentFloatingWindow);
+        tgk_closeSelArr[1] = @selector(closeWindowWithoutTerminatingProcessImmediately);
         tgk_closeSelArr[2] = @selector(closeCurrentFloatingWindow);
     }
     return tgk_closeSelArr;
@@ -672,14 +672,19 @@ static void tgk_diagSubviews(UIView *v, int depth) {
 // 取自对 TrollOpenJB.dylib 的字符串提取：closeWindowWithoutTerminatingProcessImmediately
 // 等显式"不杀进程"，是用户硬指标（关分屏必须保 wetype 进程、下次语音不重跳）。
 // 绝不再用关键词扫（关键词会误中 setCloseButton: 之类属性访问器）。
+// v1.0.33 修正：原 cand[0]=closeWindow...Immediately 虽“不杀进程”但整窗拆除→iOS 挂起 wetype→CPU 停→
+// 下次语音冷启动重弹分屏。改保活优先：cand[0]=minimizeCurrentFloatingWindow（收起迷你场景、CPU 保留，
+// 等同 TrollOpen 自动消失），closeWindow...Immediately 降为兜底（仅当目标不响应 minimize 时）。
 static SEL tgk_bestCloseSel(Class c) {
     static SEL cand[6] = {0};
     if (!c) return NULL;
     if (!cand[0]) {
-        cand[0] = @selector(closeWindowWithoutTerminatingProcessImmediately);
-        cand[1] = @selector(closeWindowWithoutTerminatingProcessWithoutAnimation);
-        cand[2] = @selector(closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:);
-        cand[3] = @selector(minimizeCurrentFloatingWindow);
+        // 保活优先：minimize=收起到迷你场景，wetype 进程+CPU 保留（等同 TrollOpen 自动消失，不重弹）。
+        // closeWindow...Immediately 仅作兜底：它整窗拆除→iOS 挂起 wetype→CPU 停→下次语音冷启动重弹，故排后。
+        cand[0] = @selector(minimizeCurrentFloatingWindow);
+        cand[1] = @selector(closeWindowWithoutTerminatingProcessImmediately);
+        cand[2] = @selector(closeWindowWithoutTerminatingProcessWithoutAnimation);
+        cand[3] = @selector(closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:);
         cand[4] = @selector(closeCurrentFloatingWindow);
         cand[5] = @selector(closeFloatingWindow);
     }
@@ -845,6 +850,29 @@ static id tgk_findTrollOpenCloseManager(void) {
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         BOOL closed = NO;
+        // v1.0.33 遥测：记录各候选目标各自响应哪些关闭 selector，确认走保活(minimize)还是兜底(closeWindow)
+        if (g_wxOpenSelf) {
+            Class co = object_getClass(g_wxOpenSelf);
+            tgk_dbg(@"[TGK][wx] tel openSelf=%s minimize=%d closeImm=%d",
+                    class_getName(co),
+                    class_respondsToSelector(co, @selector(minimizeCurrentFloatingWindow)) ? 1 : 0,
+                    class_respondsToSelector(co, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0);
+        }
+        if (g_wxCloseView) {
+            Class cv = object_getClass(g_wxCloseView);
+            tgk_dbg(@"[TGK][wx] tel closeView=%s minimize=%d closeImm=%d closeCur=%d",
+                    class_getName(cv),
+                    class_respondsToSelector(cv, @selector(minimizeCurrentFloatingWindow)) ? 1 : 0,
+                    class_respondsToSelector(cv, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0,
+                    class_respondsToSelector(cv, @selector(closeCurrentFloatingWindow)) ? 1 : 0);
+        }
+        if (g_wxTargetWindow) {
+            Class cw = object_getClass(g_wxTargetWindow);
+            tgk_dbg(@"[TGK][wx] tel targetWindow=%s minimize=%d closeImm=%d",
+                    class_getName(cw),
+                    class_respondsToSelector(cw, @selector(minimizeCurrentFloatingWindow)) ? 1 : 0,
+                    class_respondsToSelector(cw, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0);
+        }
         // ① 优先：用打开分屏时动态捕获的 wetype 管理器实例 + 关闭方法
         if (g_wxOpenSelf && g_wxCloseSel && [g_wxOpenSelf respondsToSelector:g_wxCloseSel]) {
             tgk_tryCloseSel(g_wxOpenSelf, g_wxCloseSel);
@@ -1028,8 +1056,8 @@ static void tgk_closeWxViaTrollOpen(void) {
             }
             if (!g_wxTargetWindow) tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil at fire time");
         }
-        // 双保险：确保 wetype 主程序退后台、进程保留（仅当它当前确为前台时才退，避免重复操作）
-        tgk_wxBackgroundWetype();
+        // 注意：这里【不再】把 wetype 退后台！退后台会让 iOS 挂起 wetype→CPU 停→下次语音冷启动重弹分屏。
+        // 保活目标 = 让 wetype 的迷你场景保持活跃（CPU 持续），正是 TrollOpen 自动消失的行为。
     } @catch (NSException *e) {
         tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
     }
@@ -1251,12 +1279,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.32");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.33");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.32");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.33");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
