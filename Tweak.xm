@@ -548,6 +548,9 @@ static id tgk_findCloseTargetInChain(id obj) {
     }
     return nil;
 }
+// 前向声明：wetype-only 过滤辅助（定义见下方 tgk_windowBundleIsWetype 之后），供本函数及全局扫描使用
+static BOOL tgk_isWetypeSplitWindow(UIWindow *w);
+static UIWindow *tgk_pickWetypeSplitWindow(void);
 // 全局找 TrollOpen 分屏关闭目标：优先具体记录的窗口，其次所有 TOJB 浮窗，最后兜底扫全部窗口 VC 链
 static id tgk_findAnyTrollOpenCloseTarget(void) {
     __block id found = nil;
@@ -932,6 +935,9 @@ static id tgk_findMinimizeTarget(void) {
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         BOOL closed = NO;
+        // v1.0.35：先认归属，确定本次要关的 wetype 窗口（关闭时刻 bundle 已就绪，判定可靠）。
+        UIWindow *tgkWxWin = tgk_pickWetypeSplitWindow();
+        g_wxCloseTarget = tgkWxWin;
         // v1.0.33 遥测：记录各候选目标各自响应哪些关闭 selector，确认走保活(minimize)还是兜底(closeWindow)
         if (g_wxOpenSelf) {
             Class co = object_getClass(g_wxOpenSelf);
@@ -958,8 +964,7 @@ static void tgk_closeWxViaTrollOpen(void) {
         // v1.0.35：wetype-only 关闭闸门——只在关闭时刻确认目标归属 wetype，绝不波及其它 App 的分屏。
         // 触发侧照常记录/调度任意 TOJB 浮窗（v1.0.26：触发时 bundle 未就绪不能提前过滤），
         // 这里才是真正"认归属"的地方：分屏已开 ≥kWxDelay，bundle 必已写入，判定可靠。
-        UIWindow *tgkWxWin = tgk_pickWetypeSplitWindow();
-        g_wxCloseTarget = tgkWxWin;
+        // （tgkWxWin / g_wxCloseTarget 已在函数开头声明并赋值）
         // 诊断：打印所有可见 TOJB 浮窗及其 wetype 归属，便于确认过滤正确（其它 App 分屏应 wetype=0）
         for (UIWindow *w in g_wxVisibleTOJB) {
             tgk_dbg(@"[TGK][wx] fire: visible TOJB %s wetype=%d",
