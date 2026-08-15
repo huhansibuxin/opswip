@@ -69,6 +69,9 @@ static __weak UIWindow *g_wxTargetWindow = nil;
 // 打开分屏时动态捕获的“关闭控制器”与其关闭方法（v1.0.25 关键修正）
 static __weak id g_wxOpenSelf = nil;     // 打开分屏的控制器实例(self)，弱引用避免强持有 VC
 static SEL  g_wxCloseSel  = NULL;        // 动态扫出的关闭 selector（closeWindow.../minimize.../dismiss...）
+// 缓存：扫描【所有类】后，响应关闭方法(closeWindowWithoutTerminatingProcessImmediately 等)的类，
+// 这些即“浮窗管理器”候选。实测关闭方法不在 TOJB* 命名类上，故改为全类扫描（v1.0.29 修正）。
+static NSMutableArray *g_closeMgrClasses = nil;
 static BOOL      g_wxWindowTriggerReady  = NO;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
@@ -514,13 +517,26 @@ static SEL *tgk_closeSels(void) {
     }
     return tgk_closeSelArr;
 }
-// 在某个对象及其“浮窗 VC 链”上找第一个能关分屏的对象
+// 在某个对象及其“浮窗 VC 链 / windowScene.delegate / window.delegate”上找第一个能关分屏的对象
 static id tgk_findCloseTargetInChain(id obj) {
     if (!obj) return nil;
     SEL *cs = tgk_closeSels();
     for (int i = 0; i < 3; i++) if ([obj respondsToSelector:cs[i]]) return obj;
     if ([obj isKindOfClass:[UIWindow class]]) {
-        UIViewController *vc = [(UIWindow *)obj rootViewController];
+        UIWindow *w = (UIWindow *)obj;
+        // windowScene 的 delegate（如 UIWindowSceneDelegate 子类，常是浮窗场景的管理者）
+        if ([w respondsToSelector:@selector(windowScene)]) {
+            id ws = ((id (*)(id, SEL))objc_msgSend)(w, @selector(windowScene));
+            if (ws && [ws respondsToSelector:@selector(delegate)]) {
+                id d = ((id (*)(id, SEL))objc_msgSend)(ws, @selector(delegate));
+                if (d) for (int i = 0; i < 3; i++) if ([d respondsToSelector:cs[i]]) return d;
+            }
+        }
+        if ([w respondsToSelector:@selector(delegate)]) {
+            id d = ((id (*)(id, SEL))objc_msgSend)(w, @selector(delegate));
+            if (d) for (int i = 0; i < 3; i++) if ([d respondsToSelector:cs[i]]) return d;
+        }
+        UIViewController *vc = [w rootViewController];
         while (vc) {
             for (int i = 0; i < 3; i++) if ([vc respondsToSelector:cs[i]]) return vc;
             for (UIViewController *ch in vc.childViewControllers)
@@ -589,89 +605,163 @@ static BOOL tgk_windowBundleIsWetype(UIWindow *w) {
     return NO;
 }
 
-// 兜底：扫描所有 TOJB* 类，找响应关闭方法、且能通过单例访问器取到实例的管理器。
-// 两遍：第一遍只认归属 wetype（splitBundleID 等确认）；若拿不到 bundle，第二遍退化为
-// "任意 TOJB 浮窗管理器单例"（关掉当前可见浮窗）。用户主场景是 wetype 单浮窗，退化也能关掉。
-static id tgk_findTrollOpenManagerWetype(void) {
+// 按 selector 名正确传参调用关闭方法（SkippingAnimationAndBackgroundUpdate: 需带 BOOL 参数）。
+// 返回 YES=已调用。统一走这里避免参数个数不匹配导致未定义行为。
+static BOOL tgk_tryCloseSel(id target, SEL cs) {
+    if (!target || !cs || ![target respondsToSelector:cs]) return NO;
+    const char *nm = sel_getName(cs);
+    if (strstr(nm, "SkippingAnimationAndBackgroundUpdate")) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(target, cs, YES);
+    } else {
+        ((void (*)(id, SEL))objc_msgSend)(target, cs);
+    }
+    return YES;
+}
+// 候选“浮窗管理器”单例访问器
+static NSArray *tgk_singletonAccessors(void) {
+    return @[@"sharedInstance", @"defaultManager", @"sharedManager",
+             @"sharedFloatingManager", @"defaultFloatingManager", @"currentFloatingManager",
+             @"sharedFloatingWindowManager", @"floatingWindowManager", @"manager",
+             @"sharedFloatingController", @"defaultFloatingController", @"sharedController",
+             @"defaultController", @"mainFloatingController", @"sharedFloatingWindowController",
+             @"sharedFloatingWindow", @"defaultFloatingWindow", @"floatingController"];
+}
+// 候选“指向当前分屏窗口”的属性（用于判断管理器是否持有我们要关的那个浮窗）
+static NSArray *tgk_windowBackingKeys(void) {
+    return @[@"floatingWindow", @"currentFloatingWindow", @"window", @"splitWindow",
+             @"floatingViewController", @"currentWindow", @"fullscreenWindow",
+             @"splitViewController", @"floatingWindowController"];
+}
+// 扫描【所有类】找响应关闭方法的类，缓存为“浮窗管理器”候选（v1.0.29：不再只认 TOJB*）。
+// 实测关闭方法并不在 TOJB* 命名类上，而在某个非 TOJB* 前缀的浮窗管理器单例上。
+static void tgk_cacheCloseMgrClasses(void) {
     int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return nil;
+    if (n <= 0) { g_closeMgrClasses = nil; return; }
     Class *buf = (Class *)malloc(n * sizeof(Class));
-    if (!buf) return nil;
+    if (!buf) { g_closeMgrClasses = nil; return; }
     objc_getClassList(buf, n);
-    NSArray *acc = @[@"sharedInstance", @"defaultManager", @"sharedManager",
-                     @"sharedFloatingManager", @"defaultFloatingManager", @"currentFloatingManager",
-                     @"sharedFloatingWindowManager", @"floatingWindowManager", @"manager",
-                     @"sharedFloatingController", @"defaultFloatingController", @"sharedController",
-                     @"defaultController", @"mainFloatingController", @"sharedFloatingWindowController",
-                     @"sharedFloatingWindow", @"defaultFloatingWindow", @"floatingController"];
-    id foundWetype = nil, foundAny = nil;
+    NSMutableArray *arr = [NSMutableArray array];
     for (int i = 0; i < n; i++) {
         Class c = buf[i];
         if (!c || class_isMetaClass(c)) continue;
-        const char *nm = class_getName(c);
-        if (!nm || !strstr(nm, "TOJB")) continue;
-        SEL cs = tgk_bestCloseSel(c);
-        if (!cs) continue;
-        Class mc = objc_getMetaClass(class_getName(c));
+        if (tgk_bestCloseSel(c)) [arr addObject:c];
+    }
+    free(buf);
+    g_closeMgrClasses = arr;
+    tgk_dbg(@"[TGK][wx] cached %lu close-mgr candidate classes", (unsigned long)arr.count);
+    for (Class c in arr) tgk_dbg(@"[TGK][wx]   close-mgr-candidate: %s", class_getName(c));
+}
+// 从缓存的候选类里取“浮窗管理器”单例：优先持有当前分屏窗口 / 归属 wetype / TrollOpen 系类名，最后退化任意。
+static id tgk_findTrollOpenCloseManager(void) {
+    if (!g_closeMgrClasses || g_closeMgrClasses.count == 0) tgk_cacheCloseMgrClasses(); // 惰性兜底：首次/类未就绪时重扫
+    if (!g_closeMgrClasses || g_closeMgrClasses.count == 0) return nil;
+    NSArray *acc = tgk_singletonAccessors();
+    NSArray *wkeys = tgk_windowBackingKeys();
+    id bestLinked = nil, bestWetype = nil, bestTroll = nil, bestAny = nil;
+    for (Class c in g_closeMgrClasses) {
+        const char *cn = class_getName(c);
+        BOOL trollish = cn && (strstr(cn,"Troll")||strstr(cn,"TOJB")||strstr(cn,"Floating")||
+                               strstr(cn,"Split")||strstr(cn,"MultiScreen")||strstr(cn,"Window")||strstr(cn,"Swap"));
+        Class mc = objc_getMetaClass(cn);
+        id inst = nil;
         for (NSString *an in acc) {
             SEL as = NSSelectorFromString(an);
             if (mc && class_respondsToSelector(mc, as)) {
-                id inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
-                if (inst && [inst respondsToSelector:cs]) {
-                    if (!foundAny) foundAny = inst;
-                    if (!foundWetype && tgk_objBundleIsWetype(inst)) foundWetype = inst;
-                    break;
+                inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
+                if (inst) break;
+            }
+        }
+        if (!inst) continue;
+        SEL cs = tgk_bestCloseSel(object_getClass(inst));
+        if (!cs || ![inst respondsToSelector:cs]) continue;
+        // 持有当前分屏窗口？
+        if (g_wxTargetWindow && !bestLinked) {
+            for (NSString *k in wkeys) {
+                SEL ks = NSSelectorFromString(k);
+                if ([inst respondsToSelector:ks]) {
+                    id v = ((id (*)(id,SEL))objc_msgSend)(inst, ks);
+                    if (v == g_wxTargetWindow) { bestLinked = inst; break; }
                 }
             }
         }
+        if (!bestWetype && tgk_objBundleIsWetype(inst)) bestWetype = inst;
+        if (!bestTroll && trollish) bestTroll = inst;
+        if (!bestAny) bestAny = inst;
     }
-    free(buf);
-    if (foundWetype) { tgk_dbg(@"[TGK][wx] manager-scan: found wetype manager"); return foundWetype; }
-    if (foundAny)    { tgk_dbg(@"[TGK][wx] manager-scan: no wetype bundle, use any floating manager"); return foundAny; }
+    if (bestLinked) { tgk_dbg(@"[TGK][wx] mgr: use linked-to-window %s", class_getName(object_getClass(bestLinked))); return bestLinked; }
+    if (bestWetype) { tgk_dbg(@"[TGK][wx] mgr: use wetype %s", class_getName(object_getClass(bestWetype))); return bestWetype; }
+    if (bestTroll)  { tgk_dbg(@"[TGK][wx] mgr: use trollish %s", class_getName(object_getClass(bestTroll))); return bestTroll; }
+    if (bestAny)    { tgk_dbg(@"[TGK][wx] mgr: use any %s", class_getName(object_getClass(bestAny))); return bestAny; }
     return nil;
 }
 
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
-//   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记日志，绝不杀进程。
-// 三级查找：① 打开时捕获的 wetype 管理器实例 → ② 扫描归属 wetype 的管理器单例 → ③ 窗口→VC 链。
+//   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记详细诊断，绝不杀进程。
+// 三级查找：① 打开时捕获的管理器实例 → ② 全类扫描的浮窗管理器单例 → ③ 窗口→VC 链。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         BOOL closed = NO;
-        // ① 优先：用打开分屏时动态捕获的 wetype 管理器实例 + 关闭方法（最确定，关闭 selector 就在它身上）
+        // ① 优先：用打开分屏时动态捕获的 wetype 管理器实例 + 关闭方法
         if (g_wxOpenSelf && g_wxCloseSel && [g_wxOpenSelf respondsToSelector:g_wxCloseSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(g_wxOpenSelf, g_wxCloseSel);
+            tgk_tryCloseSel(g_wxOpenSelf, g_wxCloseSel);
             tgk_dbg(@"[TGK][wx] A closed %s via captured sel %s (process kept)",
                     class_getName(object_getClass(g_wxOpenSelf)), sel_getName(g_wxCloseSel));
             closed = YES;
         }
-        // ② 兜底：扫描所有 TOJB 类找归属 wetype 的管理器单例，调其关闭方法
+        // ② 兜底：全类扫描找浮窗管理器单例（优先持有当前窗口/归属 wetype），调其关闭方法
         if (!closed) {
-            id mgr = tgk_findTrollOpenManagerWetype();
+            id mgr = tgk_findTrollOpenCloseManager();
             if (mgr) {
                 SEL cs = tgk_bestCloseSel(object_getClass(mgr));
-                if (cs && [mgr respondsToSelector:cs]) {
-                    ((void (*)(id, SEL))objc_msgSend)(mgr, cs);
-                    tgk_dbg(@"[TGK][wx] A closed %s via manager-scan sel %s (process kept)",
+                if (cs && tgk_tryCloseSel(mgr, cs)) {
+                    tgk_dbg(@"[TGK][wx] A closed %s via manager sel %s (process kept)",
                             class_getName(object_getClass(mgr)), sel_getName(cs));
                     closed = YES;
                 }
             }
         }
-        // ③ 最后兜底：沿窗口→VC 链找关闭目标（仅 TOJB/非截图窗口）
+        // ③ 最后兜底：沿窗口→VC 链找关闭目标（含 windowScene.delegate / window.delegate）
         if (!closed) {
             id target = tgk_findAnyTrollOpenCloseTarget();
             if (target) {
                 SEL cs = tgk_bestCloseSel(object_getClass(target));
-                if (cs && [target respondsToSelector:cs]) {
-                    ((void (*)(id, SEL))objc_msgSend)(target, cs);
-                    tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
+                if (cs && tgk_tryCloseSel(target, cs)) {
+                    tgk_dbg(@"[TGK][wx] A closed %s via chain sel %s (process kept)",
                             class_getName(object_getClass(target)), sel_getName(cs));
                     closed = YES;
                 }
             }
         }
-        if (!closed) tgk_dbg(@"[TGK][wx] A: NO close target found (captured=%@ manager-scan empty)",
-                             g_wxOpenSelf ? @"yes" : @"nil");
+        if (!closed) {
+            // 详细诊断：候选管理器类 + 当前分屏窗口的链结构，供下一步精准定位
+            tgk_dbg(@"[TGK][wx] A: NO close target found (captured=%@ cachedMgr=%lu)",
+                     g_wxOpenSelf ? @"yes" : @"nil",
+                     (unsigned long)(g_closeMgrClasses ? g_closeMgrClasses.count : 0));
+            if (g_closeMgrClasses) for (Class c in g_closeMgrClasses)
+                tgk_dbg(@"[TGK][wx]   diag-mgr: %s", class_getName(c));
+            if (g_wxTargetWindow) {
+                UIWindow *w = g_wxTargetWindow;
+                tgk_dbg(@"[TGK][wx]   diag-win: %s rootVC=%s", class_getName(object_getClass(w)),
+                         w.rootViewController ? class_getName(object_getClass(w.rootViewController)) : "(nil)");
+                UIViewController *vc = w.rootViewController;
+                while (vc) {
+                    tgk_dbg(@"[TGK][wx]   diag-vc: %s presented=%s children=%lu",
+                             class_getName(object_getClass(vc)),
+                             vc.presentedViewController ? class_getName(object_getClass(vc.presentedViewController)) : "(nil)",
+                             (unsigned long)vc.childViewControllers.count);
+                    vc = vc.presentedViewController;
+                }
+                if ([w respondsToSelector:@selector(windowScene)]) {
+                    id ws = ((id (*)(id,SEL))objc_msgSend)(w, @selector(windowScene));
+                    if (ws && [ws respondsToSelector:@selector(delegate)]) {
+                        id d = ((id (*)(id,SEL))objc_msgSend)(ws, @selector(delegate));
+                        tgk_dbg(@"[TGK][wx]   diag-scene-delegate: %s", d ? class_getName(object_getClass(d)) : "(nil)");
+                    }
+                }
+            } else {
+                tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil (window already gone?)");
+            }
+        }
         // 双保险：确保 wetype 主程序退后台、进程保留（仅当它当前确为前台时才退，避免重复操作）
         tgk_wxBackgroundWetype();
     } @catch (NSException *e) {
@@ -877,12 +967,30 @@ static void tgk_hookTrollOpenOpen(void) {
     tgk_dbg(@"[TGK][wx] open-hook scan done, hooked=%d", hooked);
 }
 
+// 版本切换时自动清空上一版日志（满足“推送下一版清上一版日志”的要求）：
+// 若日志首行不含当前版本号，说明是旧版残留，先截断再写新日志。
+static void tgk_maybeTruncateLog(const char *ver) {
+    NSString *path = @"/var/mobile/Library/tgk_debug.log";
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:path]) return;
+    NSData *head = [NSData dataWithContentsOfFile:path options:NSDataReadingUncached error:nil];
+    if (!head || head.length == 0) return;
+    NSUInteger len = MIN((NSUInteger)head.length, (NSUInteger)256);
+    NSString *s = [[NSString alloc] initWithData:[head subdataWithRange:NSMakeRange(0, len)]
+                                         encoding:NSUTF8StringEncoding];
+    if (s.length && ![s containsString:[NSString stringWithUTF8String:ver]]) {
+        [@"" writeToFile:path atomically:NO encoding:NSUTF8StringEncoding error:nil];
+        NSLog(@"[TGK] log truncated for new version %s", ver);
+    }
+}
+
 %ctor {
+    tgk_maybeTruncateLog("v1.0.29");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.28");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.29");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
@@ -890,6 +998,7 @@ static void tgk_hookTrollOpenOpen(void) {
                    dispatch_get_main_queue(), ^{
         reloadSettings();
         tgk_hookTrollOpenOpen();   // 运行时勾住 TrollOpen 打开全屏的方法（主触发）
+        tgk_cacheCloseMgrClasses(); // 全类扫描缓存“浮窗管理器”候选类（关闭方法不在 TOJB* 类上）
         enumerateAllWindows(^(UIWindow *w) {
             const char *cn = class_getName(object_getClass(w));
             if (cn && tgk_isTrollOpenWindowClass(cn)) [g_wxPersistentTOJB addObject:w];
