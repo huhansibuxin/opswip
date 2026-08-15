@@ -540,37 +540,126 @@ static id tgk_findAnyTrollOpenCloseTarget(void) {
     return found;
 }
 
+// 已知 TrollOpen 关闭 selector（按"保进程"优先级精确匹配）。
+// 取自对 TrollOpenJB.dylib 的字符串提取：closeWindowWithoutTerminatingProcessImmediately
+// 等显式"不杀进程"，是用户硬指标（关分屏必须保 wetype 进程、下次语音不重跳）。
+// 绝不再用关键词扫（关键词会误中 setCloseButton: 之类属性访问器）。
+static SEL tgk_bestCloseSel(Class c) {
+    static SEL cand[6] = {0};
+    if (!c) return NULL;
+    if (!cand[0]) {
+        cand[0] = @selector(closeWindowWithoutTerminatingProcessImmediately);
+        cand[1] = @selector(closeWindowWithoutTerminatingProcessWithoutAnimation);
+        cand[2] = @selector(closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:);
+        cand[3] = @selector(minimizeCurrentFloatingWindow);
+        cand[4] = @selector(closeCurrentFloatingWindow);
+        cand[5] = @selector(closeFloatingWindow);
+    }
+    for (int i = 0; i < 6; i++)
+        if (class_respondsToSelector(c, cand[i])) return cand[i];
+    return NULL;
+}
+
+// 判断某对象(管理器/窗口/VC)是否归属 wetype 分屏（best-effort，读常见 bundle 属性）。
+// splitBundleID 是 TrollOpen 记录"被管理 App"的 bundle 的属性，命中即确认是微信输入法。
+static BOOL tgk_objBundleIsWetype(id o) {
+    if (!o) return NO;
+    NSArray *keys = @[@"splitBundleID", @"bundleIdentifier", @"floatingBundleID", @"pendingFullscreenBundleID"];
+    for (NSString *k in keys) {
+        SEL s = NSSelectorFromString(k);
+        if ([o respondsToSelector:s]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(o, s);
+            if (v && [v isKindOfClass:[NSString class]] && [v isEqualToString:kWxBundle]) return YES;
+        }
+    }
+    return NO;
+}
+static BOOL tgk_windowBundleIsWetype(UIWindow *w) {
+    if (tgk_objBundleIsWetype(w)) return YES;
+    UIViewController *vc = w.rootViewController;
+    while (vc) { if (tgk_objBundleIsWetype(vc)) return YES; vc = vc.presentedViewController; }
+    return NO;
+}
+
+// 兜底：扫描所有 TOJB* 类，找既响应关闭方法、又归属 wetype、且能通过单例访问器取到实例的管理器。
+// 仅当 manager 的 bundle 确认是 wetype 才返回，绝不误关其它 App 的分屏浮窗。
+static id tgk_findTrollOpenManagerWetype(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return nil;
+    Class *buf = (Class *)malloc(n * sizeof(Class));
+    if (!buf) return nil;
+    objc_getClassList(buf, n);
+    NSArray *acc = @[@"sharedInstance", @"defaultManager", @"sharedManager",
+                     @"sharedFloatingManager", @"defaultFloatingManager", @"currentFloatingManager",
+                     @"sharedFloatingWindowManager", @"floatingWindowManager", @"manager",
+                     @"sharedFloatingController", @"defaultFloatingController", @"sharedController",
+                     @"defaultController", @"mainFloatingController", @"sharedFloatingWindowController",
+                     @"sharedFloatingWindow", @"defaultFloatingWindow", @"floatingController"];
+    id found = nil;
+    for (int i = 0; i < n && !found; i++) {
+        Class c = buf[i];
+        if (!c || class_isMetaClass(c)) continue;
+        const char *nm = class_getName(c);
+        if (!nm || !strstr(nm, "TOJB")) continue;
+        SEL cs = tgk_bestCloseSel(c);
+        if (!cs) continue;
+        Class mc = objc_getMetaClass(class_getName(c));
+        for (NSString *an in acc) {
+            SEL as = NSSelectorFromString(an);
+            if (mc && class_respondsToSelector(mc, as)) {
+                id inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
+                if (inst && [inst respondsToSelector:cs] && tgk_objBundleIsWetype(inst)) {
+                    found = inst; break;
+                }
+            }
+        }
+    }
+    free(buf);
+    return found;
+}
+
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
 //   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记日志，绝不杀进程。
+// 三级查找：① 打开时捕获的 wetype 管理器实例 → ② 扫描归属 wetype 的管理器单例 → ③ 窗口→VC 链。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         BOOL closed = NO;
-        // ① 优先：用打开分屏时动态捕获的控制器 + 关闭方法（最确定，关闭 selector 就在它身上）
+        // ① 优先：用打开分屏时动态捕获的 wetype 管理器实例 + 关闭方法（最确定，关闭 selector 就在它身上）
         if (g_wxOpenSelf && g_wxCloseSel && [g_wxOpenSelf respondsToSelector:g_wxCloseSel]) {
             ((void (*)(id, SEL))objc_msgSend)(g_wxOpenSelf, g_wxCloseSel);
             tgk_dbg(@"[TGK][wx] A closed %s via captured sel %s (process kept)",
                     class_getName(object_getClass(g_wxOpenSelf)), sel_getName(g_wxCloseSel));
             closed = YES;
-        } else {
-            // ② 兜底：沿窗口→VC 链找关闭目标
-            id target = tgk_findAnyTrollOpenCloseTarget();
-            if (target) {
-                SEL *cs = tgk_closeSels();
-                for (int k = 0; k < 3; k++) {
-                    if ([target respondsToSelector:cs[k]]) {
-                        ((void (*)(id, SEL))objc_msgSend)(target, cs[k]);
-                        tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
-                                class_getName(object_getClass(target)), sel_getName(cs[k]));
-                        closed = YES; break;
-                    }
+        }
+        // ② 兜底：扫描所有 TOJB 类找归属 wetype 的管理器单例，调其关闭方法
+        if (!closed) {
+            id mgr = tgk_findTrollOpenManagerWetype();
+            if (mgr) {
+                SEL cs = tgk_bestCloseSel(object_getClass(mgr));
+                if (cs && [mgr respondsToSelector:cs]) {
+                    ((void (*)(id, SEL))objc_msgSend)(mgr, cs);
+                    tgk_dbg(@"[TGK][wx] A closed %s via manager-scan sel %s (process kept)",
+                            class_getName(object_getClass(mgr)), sel_getName(cs));
+                    closed = YES;
                 }
-                if (!closed) tgk_dbg(@"[TGK][wx] A: target %s has no close sel",
-                                     class_getName(object_getClass(target)));
             }
         }
-        if (!closed) tgk_dbg(@"[TGK][wx] A: NO close target found (captured=%@ win-chain empty)",
+        // ③ 最后兜底：沿窗口→VC 链找关闭目标（仅 TOJB/非截图窗口）
+        if (!closed) {
+            id target = tgk_findAnyTrollOpenCloseTarget();
+            if (target) {
+                SEL cs = tgk_bestCloseSel(object_getClass(target));
+                if (cs && [target respondsToSelector:cs]) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, cs);
+                    tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
+                            class_getName(object_getClass(target)), sel_getName(cs));
+                    closed = YES;
+                }
+            }
+        }
+        if (!closed) tgk_dbg(@"[TGK][wx] A: NO close target found (captured=%@ manager-scan empty)",
                              g_wxOpenSelf ? @"yes" : @"nil");
-        // 双保险：确保 wetype 主程序退后台、进程保留（核心诉求：语音初始化状态留住，下次不重跳）
+        // 双保险：确保 wetype 主程序退后台、进程保留（仅当它当前确为前台时才退，避免重复操作）
         tgk_wxBackgroundWetype();
     } @catch (NSException *e) {
         tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
@@ -589,6 +678,11 @@ static void tgk_wxBackgroundWetype(void) {
                                                       @selector(applicationWithBundleIdentifier:),
                                                       kWxBundle);
         if (!app) { tgk_dbg(@"[TGK][wx] bg: no SBApplication %s", [kWxBundle UTF8String]); return; }
+        // 仅当 wetype 当前确为前台时才主动退后台；已后台则跳过，避免重复操作干扰。
+        if ([app respondsToSelector:@selector(isForeground)]) {
+            BOOL fg = ((BOOL (*)(id, SEL))objc_msgSend)(app, @selector(isForeground));
+            if (!fg) { tgk_dbg(@"[TGK][wx] bg: wetype already backgrounded, skip"); return; }
+        }
         // 候选①：老系统 suspend
         if ([app respondsToSelector:@selector(suspend)]) {
             ((void (*)(id, SEL))objc_msgSend)(app, @selector(suspend));
@@ -627,54 +721,65 @@ static void tgk_wxOpenRepl1(id self, SEL _cmd, id a);
 static SEL tgk_wxOrigSel(SEL _cmd) {
     return NSSelectorFromString([NSString stringWithFormat:@"tgk_orig_%@", NSStringFromSelector(_cmd)]);
 }
-// 打开分屏的那一下，self 就是要打开全屏的控制器（如 TOJBClass012）。
+// 打开分屏的那一下，self 即打开管理器（如 TOJBClass012 实例，或类方法下的单例）。
 // 它的类上才有真正的“关闭”方法（closeWindowWithoutTerminatingProcessImmediately /
-// minimizeCurrentFloatingWindow / dismiss...），既不在 UIWindow 也不在浮窗 VC 链上。
-// 这里动态扫描 self 的类层级，找出关闭 selector 并缓存，关闭时直接调它（最确定的信号）。
+// minimizeCurrentFloatingWindow / closeCurrentFloatingWindow 等，来自 TrollOpenJB.dylib 字符串提取）。
+// 用精确已知 selector 列表按“保进程”优先级匹配，绝不再靠关键词扫（关键词会误中 setCloseButton: 等）。
+// 若打开入口是类方法（self 是类），则尝试用单例访问器取真实实例再缓存。
 static void tgk_wxCaptureClose(id self) {
     if (!self) return;
-    g_wxOpenSelf = self;
-    Class c = object_getClass(self);
-    unsigned int n = 0;
-    while (c && c != [NSObject class] && c != [UIResponder class] && c != nil) {
-        Method *ms = class_copyMethodList(c, &n);
-        for (unsigned int i = 0; i < n; i++) {
-            SEL s = method_getName(ms[i]);
-            NSString *nm = [NSString stringWithUTF8String:sel_getName(s)];
-            BOOL isClose = ([nm containsString:@"close"]      || [nm containsString:@"dismiss"] ||
-                           [nm containsString:@"minimize"]    || [nm containsString:@"swapToFloating"] ||
-                           [nm containsString:@"exitFullscreen"] || [nm containsString:@"hideFloating"] ||
-                           [nm containsString:@"cancelFullscreen"]);
-            BOOL isOpen  = ([nm containsString:@"ToFullscreen"] || [nm containsString:@"ButtonTap"] ||
-                           [nm containsString:@"showWithBundle"] || [nm containsString:@"presentFullscreen"] ||
-                           [nm containsString:@"openFullscreen"]);
-            if (isClose && !isOpen) {
-                g_wxCloseSel = s;
-                tgk_dbg(@"[TGK][wx] captured close sel=%s on %s", sel_getName(s), class_getName(c));
-                free(ms);
-                return;
+    id target = self;
+    if (class_isMetaClass(object_getClass(self))) {
+        // self 是类（类方法打开路径），尝试取单例实例
+        Class c = (Class)self;
+        NSArray *acc = @[@"sharedInstance", @"defaultManager", @"sharedManager",
+                         @"sharedFloatingManager", @"defaultFloatingManager", @"currentFloatingManager",
+                         @"sharedFloatingWindowManager", @"floatingWindowManager", @"manager",
+                         @"sharedFloatingController", @"defaultFloatingController", @"sharedController",
+                         @"defaultController", @"mainFloatingController", @"sharedFloatingWindowController",
+                         @"sharedFloatingWindow", @"defaultFloatingWindow", @"floatingController"];
+        for (NSString *an in acc) {
+            SEL as = NSSelectorFromString(an);
+            if (class_respondsToSelector(c, as)) {
+                id inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
+                if (inst) { target = inst; break; }
             }
         }
-        free(ms);
-        c = class_getSuperclass(c);
     }
-    tgk_dbg(@"[TGK][wx] no close sel found on %s hierarchy (will rely on window-chain fallback)",
-            class_getName(object_getClass(self)));
+    g_wxOpenSelf = target;
+    SEL cs = tgk_bestCloseSel(object_getClass(target));
+    if (cs) {
+        g_wxCloseSel = cs;
+        tgk_dbg(@"[TGK][wx] captured close sel=%s on %s", sel_getName(cs), class_getName(object_getClass(target)));
+    } else {
+        g_wxCloseSel = NULL;
+        tgk_dbg(@"[TGK][wx] no close sel on %s (will rely on manager-scan fallback)",
+                class_getName(object_getClass(target)));
+    }
 }
 
-static void tgk_wxCallOpenRepl(id self, SEL _cmd, id a, BOOL hasArg) {
-    SEL origSel = tgk_wxOrigSel(_cmd);
-    // 先调原方法（让 TrollOpen 正常打开全屏），再调度 3s 关闭
-    if (hasArg) ((void(*)(id,SEL,id))objc_msgSend)(self, origSel, a);
-    else        ((void(*)(id,SEL))objc_msgSend)(self, origSel);
-    tgk_dbg(@"[TGK][wx] TRIGGER=openFullscreen %s -> schedule", class_getName(object_getClass(self)));
-    tgk_wxCaptureClose(self);   // 抓住打开控制器，动态找出它的关闭方法
+// 打开分屏时统一处理：先调原方法（让 TrollOpen 正常打开），再（仅 wetype）捕获管理器并调度关闭。
+static void tgk_wxOnOpen(id self, id a) {
+    // a = 第一个参数；toj_showWithBundleID:skipOnlineLimitClose: 的首参即 bundle id，
+    // 据此精准只接管微信输入法，绝不误关其它 App 的分屏浮窗。
+    BOOL confirmedWetype = (a && [a isKindOfClass:[NSString class]] && [a isEqualToString:kWxBundle]);
+    if (!confirmedWetype) {
+        tgk_dbg(@"[TGK][wx] TRIGGER=open %s arg=%s (not wetype, skip)",
+                class_getName(object_getClass(self)),
+                (a && [a isKindOfClass:[NSString class]]) ? [a UTF8String] : "?");
+        return;
+    }
+    tgk_wxCaptureClose(self);   // 抓住打开管理器实例 + 动态找出它的关闭方法
     tgk_scheduleWxClose();
+    tgk_dbg(@"[TGK][wx] TRIGGER=open %s -> schedule (wetype)", class_getName(object_getClass(self)));
 }
-static void tgk_wxOpenRepl0(id self, SEL _cmd)                  { tgk_wxCallOpenRepl(self, _cmd, nil, NO); }
-static void tgk_wxOpenRepl1(id self, SEL _cmd, id a)           { tgk_wxCallOpenRepl(self, _cmd, a, YES); }
+static void tgk_wxOpenRepl0(id self, SEL _cmd)                { SEL o=tgk_wxOrigSel(_cmd); ((void(*)(id,SEL))objc_msgSend)(self,o); tgk_wxOnOpen(self, nil); }
+static void tgk_wxOpenRepl1(id self, SEL _cmd, id a)         { SEL o=tgk_wxOrigSel(_cmd); ((void(*)(id,SEL,id))objc_msgSend)(self,o,a); tgk_wxOnOpen(self, a); }
+static void tgk_wxOpenRepl2(id self, SEL _cmd, id a, BOOL b) { SEL o=tgk_wxOrigSel(_cmd); ((void(*)(id,SEL,id,BOOL))objc_msgSend)(self,o,a,b); tgk_wxOnOpen(self, a); }
 
-// 对某个类把 sel 换成我们的 repl（原方法保留在 tgk_orig_<sel> 下）
+// 对某个类把 sel 换成我们的 repl（原方法保留在 tgk_orig_<sel> 下）。
+// 按参数个数选 repl（0/1/2 参），避免多参方法（如 toj_showWithBundleID:skipOnlineLimitClose: 两个参数）
+// 因参数不匹配而调错原方法。
 static void tgk_swizzleOpen(Class cls, SEL sel) {
     if (!cls || !sel || class_isMetaClass(cls)) return;
     if (!class_respondsToSelector(cls, sel)) return;
@@ -682,18 +787,37 @@ static void tgk_swizzleOpen(Class cls, SEL sel) {
     if (class_respondsToSelector(cls, origSel)) return;  // 已 swizzle，跳过
     Method m = class_getInstanceMethod(cls, sel);
     if (!m) return;
+    unsigned nargs = method_getNumberOfArguments(m);
+    IMP repl = NULL;
+    if (nargs == 2)      repl = (IMP)tgk_wxOpenRepl0;
+    else if (nargs == 3) repl = (IMP)tgk_wxOpenRepl1;
+    else if (nargs == 4) repl = (IMP)tgk_wxOpenRepl2;
+    else return;  // 参数过多，跳过避免签名不匹配
     const char *types = method_getTypeEncoding(m);
-    IMP repl = (method_getNumberOfArguments(m) == 3) ? (IMP)tgk_wxOpenRepl1 : (IMP)tgk_wxOpenRepl0;
     if (!class_addMethod(cls, origSel, repl, types)) return;   // origSel 暂存 repl IMP
     Method mOrig = class_getInstanceMethod(cls, origSel);
     method_exchangeImplementations(m, mOrig);                  // 交换：sel→repl，origSel→原IMP
 }
+// 同时尝试实例方法 + 类方法（类方法在 meta-class 上），确保打开入口无论实例还是类方法都能钩住。
+static void tgk_hookOpenSelOn(Class cls, SEL sel) {
+    if (class_respondsToSelector(cls, sel)) tgk_swizzleOpen(cls, sel);
+    Class meta = objc_getMetaClass(class_getName(cls));
+    if (meta && class_respondsToSelector(meta, sel)) tgk_swizzleOpen(meta, sel);
+}
 
-// 扫描 TrollOpen 混淆类（类名含 TOJB），勾住其“打开全屏”方法
+// 扫描 TrollOpen 混淆类（类名含 TOJB），勾住其“打开分屏/全屏”方法。
+// 关键修正（v1.0.26）：语音分屏走 toj_showWithBundleID:skipOnlineLimitClose: 这条入口，
+// 此前钩的 performMultiScreenSwapToFullscreen / handleKeyboardFullscreenButtonTap: 是另一条路径，
+// 语音浮窗从未命中（日志 TRIGGER=openFullscreen 从不出现）。
 static void tgk_hookTrollOpenOpen(void) {
-    NSArray *openSels = @[@"handleKeyboardFullscreenButtonTap:",
-                          @"showWithBundleIDForMultiScreenSwap:",
-                          @"performMultiScreenSwapToFullscreen"];
+    NSArray *openSels = @[
+        @"toj_showWithBundleID:skipOnlineLimitClose:",   // 语音分屏主入口（首参=bundle id）
+        @"showWithBundleIDForMultiScreenSwap:",
+        @"handleKeyboardFullscreenButtonTap:",
+        @"handleSplitOpenButtonTap:",
+        @"performMultiScreenSwapToFullscreen",
+        @"openInSplit:"
+    ];
     int n = objc_getClassList(NULL, 0);
     if (n <= 0) return;
     Class *buf = (Class*)malloc(n * sizeof(Class));
@@ -708,7 +832,7 @@ static void tgk_hookTrollOpenOpen(void) {
         for (NSString *s in openSels) {
             SEL sel = NSSelectorFromString(s);
             if (class_respondsToSelector(c, sel)) {
-                tgk_swizzleOpen(c, sel);
+                tgk_hookOpenSelOn(c, sel);
                 hooked++;
                 tgk_dbg(@"[TGK][wx] hooked open %s %s", nm, [s UTF8String]);
             }
@@ -723,7 +847,7 @@ static void tgk_hookTrollOpenOpen(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.25");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.26");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
@@ -825,6 +949,12 @@ static void tgk_wxWindowBecameVisible(UIWindow *w) {
     const char *cn = class_getName(object_getClass(w));
     if (cn && tgk_isTrollOpenWindowClass(cn) &&
         ![g_wxPersistentTOJB containsObject:w] && !isRegionScreenshotWindowClass(cn)) {
+        // 仅当能确认该浮窗归属微信输入法才调度自动关闭，避免误关其它 App 的分屏。
+        // 拿不到 bundle 时交回打开钩（携带 bundle 参数）去判定，不在窗口触发器侧误关。
+        if (!tgk_windowBundleIsWetype(w)) {
+            tgk_dbg(@"[TGK][wx] window shown %s but bundle != wetype (skip window-trigger)", cn);
+            return;
+        }
         [g_wxVisibleTOJB addObject:w];
         g_wxTargetWindow = w;   // 记录具体分屏窗口，供精准关闭
         tgk_dbg(@"[TGK][wx] trigger=window shown %s -> schedule", cn);
