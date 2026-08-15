@@ -844,6 +844,61 @@ static id tgk_findTrollOpenCloseManager(void) {
     return nil;
 }
 
+// 保活查找（v1.0.34）：找真正响应 minimizeCurrentFloatingWindow 的浮窗管理器单例。
+// 日志已实锤 minimize 不在窗口(TOJBClass022)/子视图(TOJBClass012) 上，而在某浮窗管理器单例上；
+// 它收起迷你场景、保 wetype 进程+CPU（等同 TrollOpen 自动消失的保活）。ctor 时缓存的类可能
+// 未含 TrollOpen 已加载的类，故这里重新全类扫描筛 minimize 候选，优先持有 wetype 分屏窗口者。
+static id tgk_findMinimizeTarget(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return nil;
+    Class *buf = (Class *)malloc(n * sizeof(Class));
+    if (!buf) return nil;
+    objc_getClassList(buf, n);
+    NSMutableArray *minClasses = [NSMutableArray array];
+    for (int i = 0; i < n; i++) {
+        Class c = buf[i];
+        if (!c || class_isMetaClass(c)) continue;
+        if (class_respondsToSelector(c, @selector(minimizeCurrentFloatingWindow)))
+            [minClasses addObject:c];
+    }
+    free(buf);
+    tgk_dbg(@"[TGK][wx] min-candidates: %lu", (unsigned long)minClasses.count);
+    for (Class c in minClasses)
+        tgk_dbg(@"[TGK][wx]   min-class: %s", class_getName(c));
+    if (minClasses.count == 0) return nil;
+    NSArray *acc = tgk_singletonAccessors();
+    NSArray *wkeys = tgk_windowBackingKeys();
+    id bestLinked = nil, bestWetype = nil, bestAny = nil;
+    for (Class c in minClasses) {
+        Class mc = objc_getMetaClass(class_getName(c));
+        id inst = nil;
+        for (NSString *an in acc) {
+            SEL as = NSSelectorFromString(an);
+            if (mc && class_respondsToSelector(mc, as)) {
+                inst = ((id (*)(Class, SEL))objc_msgSend)(c, as);
+                if (inst) break;
+            }
+        }
+        if (!inst) inst = tgk_findManagerViaClassMethods(c);
+        if (!inst) continue;
+        if (![inst respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) continue;
+        if (g_wxTargetWindow && !bestLinked) {
+            for (NSString *k in wkeys) {
+                SEL ks = NSSelectorFromString(k);
+                if ([inst respondsToSelector:ks]) {
+                    id v = ((id (*)(id,SEL))objc_msgSend)(inst, ks);
+                    if (v == g_wxTargetWindow) { bestLinked = inst; break; }
+                }
+            }
+        }
+        if (!bestWetype && tgk_objBundleIsWetype(inst)) bestWetype = inst;
+        if (!bestAny) bestAny = inst;
+    }
+    if (bestLinked) { tgk_dbg(@"[TGK][wx] min: use linked %s", class_getName(object_getClass(bestLinked))); return bestLinked; }
+    if (bestWetype) { tgk_dbg(@"[TGK][wx] min: use wetype %s", class_getName(object_getClass(bestWetype))); return bestWetype; }
+    if (bestAny)    { tgk_dbg(@"[TGK][wx] min: use any %s", class_getName(object_getClass(bestAny))); return bestAny; }
+    return nil;
+}
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
 //   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记详细诊断，绝不杀进程。
 // 三级查找：① 打开时捕获的管理器实例 → ② 全类扫描的浮窗管理器单例 → ③ 窗口→VC 链。
@@ -872,6 +927,17 @@ static void tgk_closeWxViaTrollOpen(void) {
                     class_getName(cw),
                     class_respondsToSelector(cw, @selector(minimizeCurrentFloatingWindow)) ? 1 : 0,
                     class_respondsToSelector(cw, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0);
+        }
+        // 0. 保活优先（v1.0.34）：找响应 minimizeCurrentFloatingWindow 的浮窗管理器单例，
+        //    收起迷你场景→保 wetype 进程+CPU（等同 TrollOpen 自动消失的保活）。minimize 不在
+        //    窗口/子视图(TOJBClass012)上，而在管理器单例上；找不到才退回 closeWindow...Immediately 兜底。
+        if (!closed) {
+            id minT = tgk_findMinimizeTarget();
+            if (minT) {
+                tgk_tryCloseSel(minT, @selector(minimizeCurrentFloatingWindow));
+                tgk_dbg(@"[TGK][wx] A closed %s via MINIMIZE (keep-alive)", class_getName(object_getClass(minT)));
+                closed = YES;
+            }
         }
         // ① 优先：用打开分屏时动态捕获的 wetype 管理器实例 + 关闭方法
         if (g_wxOpenSelf && g_wxCloseSel && [g_wxOpenSelf respondsToSelector:g_wxCloseSel]) {
@@ -1279,12 +1345,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.33");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.34");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.33");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.34");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
