@@ -66,6 +66,9 @@ static int       g_wxGen       = 0;   // 计时代际令牌：每次触发/取�
 static NSHashTable *g_wxPersistentTOJB   = nil;
 static NSHashTable *g_wxVisibleTOJB      = nil;
 static __weak UIWindow *g_wxTargetWindow = nil;
+// 打开分屏时动态捕获的“关闭控制器”与其关闭方法（v1.0.25 关键修正）
+static __weak id g_wxOpenSelf = nil;     // 打开分屏的控制器实例(self)，弱引用避免强持有 VC
+static SEL  g_wxCloseSel  = NULL;        // 动态扫出的关闭 selector（closeWindow.../minimize.../dismiss...）
 static BOOL      g_wxWindowTriggerReady  = NO;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
@@ -541,23 +544,32 @@ static id tgk_findAnyTrollOpenCloseTarget(void) {
 //   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记日志，绝不杀进程。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
-        id target = tgk_findAnyTrollOpenCloseTarget();
-        if (target) {
-            SEL *cs = tgk_closeSels();
-            BOOL closed = NO;
-            for (int k = 0; k < 3; k++) {
-                if ([target respondsToSelector:cs[k]]) {
-                    ((void (*)(id, SEL))objc_msgSend)(target, cs[k]);
-                    tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
-                            class_getName(object_getClass(target)), sel_getName(cs[k]));
-                    closed = YES; break;
-                }
-            }
-            if (!closed) tgk_dbg(@"[TGK][wx] A: target %s has no close sel",
-                                 class_getName(object_getClass(target)));
+        BOOL closed = NO;
+        // ① 优先：用打开分屏时动态捕获的控制器 + 关闭方法（最确定，关闭 selector 就在它身上）
+        if (g_wxOpenSelf && g_wxCloseSel && [g_wxOpenSelf respondsToSelector:g_wxCloseSel]) {
+            ((void (*)(id, SEL))objc_msgSend)(g_wxOpenSelf, g_wxCloseSel);
+            tgk_dbg(@"[TGK][wx] A closed %s via captured sel %s (process kept)",
+                    class_getName(object_getClass(g_wxOpenSelf)), sel_getName(g_wxCloseSel));
+            closed = YES;
         } else {
-            tgk_dbg(@"[TGK][wx] A: NO close target found (window gone or not a TOJB floating window)");
+            // ② 兜底：沿窗口→VC 链找关闭目标
+            id target = tgk_findAnyTrollOpenCloseTarget();
+            if (target) {
+                SEL *cs = tgk_closeSels();
+                for (int k = 0; k < 3; k++) {
+                    if ([target respondsToSelector:cs[k]]) {
+                        ((void (*)(id, SEL))objc_msgSend)(target, cs[k]);
+                        tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
+                                class_getName(object_getClass(target)), sel_getName(cs[k]));
+                        closed = YES; break;
+                    }
+                }
+                if (!closed) tgk_dbg(@"[TGK][wx] A: target %s has no close sel",
+                                     class_getName(object_getClass(target)));
+            }
         }
+        if (!closed) tgk_dbg(@"[TGK][wx] A: NO close target found (captured=%@ win-chain empty)",
+                             g_wxOpenSelf ? @"yes" : @"nil");
         // 双保险：确保 wetype 主程序退后台、进程保留（核心诉求：语音初始化状态留住，下次不重跳）
         tgk_wxBackgroundWetype();
     } @catch (NSException *e) {
@@ -583,7 +595,13 @@ static void tgk_wxBackgroundWetype(void) {
             tgk_dbg(@"[TGK][wx] bg: suspend ok (process kept)");
             return;
         }
-        // 候选②：SBMainWorkspace 退前台 App（iOS16 常见可用路径）
+        // 候选②：deactivate（部分 iOS 版本无参形式）
+        if ([app respondsToSelector:@selector(deactivate)]) {
+            ((void (*)(id, SEL))objc_msgSend)(app, @selector(deactivate));
+            tgk_dbg(@"[TGK][wx] bg: deactivate ok (process kept)");
+            return;
+        }
+        // 候选③：SBMainWorkspace 退前台 App（iOS16 常见可用路径）
         Class W = %c(SBMainWorkspace);
         if (W) {
             id ws = ((id (*)(Class, SEL))objc_msgSend)(W, @selector(sharedInstance));
@@ -609,12 +627,48 @@ static void tgk_wxOpenRepl1(id self, SEL _cmd, id a);
 static SEL tgk_wxOrigSel(SEL _cmd) {
     return NSSelectorFromString([NSString stringWithFormat:@"tgk_orig_%@", NSStringFromSelector(_cmd)]);
 }
+// 打开分屏的那一下，self 就是要打开全屏的控制器（如 TOJBClass012）。
+// 它的类上才有真正的“关闭”方法（closeWindowWithoutTerminatingProcessImmediately /
+// minimizeCurrentFloatingWindow / dismiss...），既不在 UIWindow 也不在浮窗 VC 链上。
+// 这里动态扫描 self 的类层级，找出关闭 selector 并缓存，关闭时直接调它（最确定的信号）。
+static void tgk_wxCaptureClose(id self) {
+    if (!self) return;
+    g_wxOpenSelf = self;
+    Class c = object_getClass(self);
+    unsigned int n = 0;
+    while (c && c != [NSObject class] && c != [UIResponder class] && c != nil) {
+        Method *ms = class_copyMethodList(c, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            SEL s = method_getName(ms[i]);
+            NSString *nm = [NSString stringWithUTF8String:sel_getName(s)];
+            BOOL isClose = ([nm containsString:@"close"]      || [nm containsString:@"dismiss"] ||
+                           [nm containsString:@"minimize"]    || [nm containsString:@"swapToFloating"] ||
+                           [nm containsString:@"exitFullscreen"] || [nm containsString:@"hideFloating"] ||
+                           [nm containsString:@"cancelFullscreen"]);
+            BOOL isOpen  = ([nm containsString:@"ToFullscreen"] || [nm containsString:@"ButtonTap"] ||
+                           [nm containsString:@"showWithBundle"] || [nm containsString:@"presentFullscreen"] ||
+                           [nm containsString:@"openFullscreen"]);
+            if (isClose && !isOpen) {
+                g_wxCloseSel = s;
+                tgk_dbg(@"[TGK][wx] captured close sel=%s on %s", sel_getName(s), class_getName(c));
+                free(ms);
+                return;
+            }
+        }
+        free(ms);
+        c = class_getSuperclass(c);
+    }
+    tgk_dbg(@"[TGK][wx] no close sel found on %s hierarchy (will rely on window-chain fallback)",
+            class_getName(object_getClass(self)));
+}
+
 static void tgk_wxCallOpenRepl(id self, SEL _cmd, id a, BOOL hasArg) {
     SEL origSel = tgk_wxOrigSel(_cmd);
     // 先调原方法（让 TrollOpen 正常打开全屏），再调度 3s 关闭
     if (hasArg) ((void(*)(id,SEL,id))objc_msgSend)(self, origSel, a);
     else        ((void(*)(id,SEL))objc_msgSend)(self, origSel);
     tgk_dbg(@"[TGK][wx] TRIGGER=openFullscreen %s -> schedule", class_getName(object_getClass(self)));
+    tgk_wxCaptureClose(self);   // 抓住打开控制器，动态找出它的关闭方法
     tgk_scheduleWxClose();
 }
 static void tgk_wxOpenRepl0(id self, SEL _cmd)                  { tgk_wxCallOpenRepl(self, _cmd, nil, NO); }
@@ -669,7 +723,7 @@ static void tgk_hookTrollOpenOpen(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.24");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.25");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
