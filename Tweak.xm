@@ -8,6 +8,21 @@
 #include <mach/mach.h>
 #import <signal.h>
 
+// 声明要用到的 SpringBoard 私有类/方法（仅声明，不导入私有头；
+// 通过 objc_msgSend / %c 运行时取类，避免链接依赖与野指针反引用）。
+// 判据一律走合法类名/selector，绝不反引用不可信指针（见 MEMORY 铁律）。
+@interface SBApplication : NSObject
+- (NSString *)bundleIdentifier;
+- (void)suspend;
+- (void)killForSafety;
+- (NSInteger)pid;
+@end
+
+@interface SBApplicationController : NSObject
++ (instancetype)sharedInstance;
+- (id)applicationWithBundleIdentifier:(NSString *)bundleIdentifier;
+@end
+
 /*
  * TrollGestureKiller v1.0.8 —— 基于稳定版 d892a38（不崩）改造
  *
@@ -435,11 +450,13 @@ static void tgk_closeWxViaTrollOpen(void) {
 // B：模拟手动划后台/上滑杀——从 SpringBoard 侧 suspend / kill 微信输入法进程
 static void tgk_wxKillApp(void) {
     @try {
-        Class C = objc_getClass("SBApplicationController");
+        Class C = %c(SBApplicationController);   // 运行时取类，无链接依赖
         if (!C) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController class"); return; }
-        id ctrl = [C sharedInstance];
+        id ctrl = ((id (*)(Class, SEL))objc_msgSend)(C, @selector(sharedInstance));
         if (!ctrl) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController instance"); return; }
-        id app = [ctrl applicationWithBundleIdentifier:kWxBundle];
+        id app = ((id (*)(id, SEL, id))objc_msgSend)(ctrl,
+                                                      @selector(applicationWithBundleIdentifier:),
+                                                      kWxBundle);
         if (!app) { tgk_dbg(@"[TGK][wx] B: no SBApplication %s", [kWxBundle UTF8String]); return; }
         // 划后台优先（suspend，保留进程），失败再杀
         if ([app respondsToSelector:@selector(suspend)]) {
