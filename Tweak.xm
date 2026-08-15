@@ -1,10 +1,12 @@
 #import <UIKit/UIKit.h>
 #include <substrate.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
 #include <unistd.h>
 #include <stdarg.h>
 #include <mach/mach.h>
+#import <signal.h>
 
 /*
  * TrollGestureKiller v1.0.8 —— 基于稳定版 d892a38（不崩）改造
@@ -32,6 +34,15 @@ static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disableDrag = NO;
 static BOOL g_disableTap  = NO;
+
+// ===== 微信输入法（com.tencent.wetype）分屏自动关闭（新功能，独立于手势逻辑）=====
+static NSString *const kWxAutoCloseKey = @"wxKeyboardAutoClose";  // 总开关，默认 ON
+static NSString *const kWxCloseModeKey = @"wxCloseMode";          // NO=复用TrollOpen关闭(A) YES=杀进程/划后台(B)
+static NSString *const kWxBundle       = @"com.tencent.wetype";   // 微信输入法 bundle id
+static const  NSTimeInterval kWxDelay  = 3.0;                     // 分屏出现后延迟秒数（原始回调关闭 1~2s 太短，语音没初始化完）
+static BOOL      g_wxAutoClose = YES;
+static BOOL      g_wxKillMode  = NO;
+static int       g_wxGen       = 0;   // 计时代际令牌：每次触发/取消 +1，作废旧的待触发计时
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -347,13 +358,117 @@ static void tgk_dbg(NSString *fmt, ...) {
 static void reloadSettings(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
-    tgk_dbg(@"[TGK] reloadSettings drag=%d tap=%d", g_disableDrag, g_disableTap);
+    g_wxAutoClose = tgk_bool(kWxAutoCloseKey, YES);
+    g_wxKillMode  = tgk_bool(kWxCloseModeKey,  NO);
+    tgk_dbg(@"[TGK] reloadSettings drag=%d tap=%d wxAuto=%d wxKill=%d",
+            g_disableDrag, g_disableTap, g_wxAutoClose, g_wxKillMode);
     applyDisable();
+}
+
+// ===================== 微信输入法分屏自动关闭（新功能，独立于手势逻辑） =====================
+// 触发：SBApplication(com.tencent.wetype) 被激活（即 TrollOpen 把它跳进分屏）时，
+//   延迟 kWxDelay 秒（让语音初始化完）再关闭分屏，等价“全屏跳转只生效一次”，
+//   避免 TrollOpen 自带“回调关闭”1~2s 太短导致语音未初始化→下次又重跳的死循环。
+// 关闭方式（设置 wxCloseMode 切换）：
+//   A=NO：复用 TrollOpen 自身关闭机制（找到 TOJB 浮窗对象，调其
+//         closeCurrentFloatingWindow / minimizeCurrentFloatingWindow，保留进程=划后台）。
+//   B=YES：模拟手动划后台/上滑杀——从 SpringBoard 侧 suspend / kill 微信输入法进程。
+
+static void tgk_closeWxViaTrollOpen(void);  // 前向声明
+static void tgk_wxKillApp(void);            // 前向声明
+
+// 取消所有待触发的计时（作废当前代际）
+static void tgk_cancelWxClose(void) {
+    ++g_wxGen;
+}
+
+// 触发关闭（3s 后由 dispatch 回调调用，已校验代际）
+static void tgk_fireWxClose(void) {
+    if (!g_wxAutoClose) return;
+    tgk_dbg(@"[TGK][wx] fire close killMode=%d", g_wxKillMode);
+    if (g_wxKillMode) tgk_wxKillApp();
+    else              tgk_closeWxViaTrollOpen();
+}
+
+// 安排一次延迟关闭（每次激活都重设，3s 从最后一次激活算起）
+static void tgk_scheduleWxClose(void) {
+    if (!g_wxAutoClose) return;
+    int myGen = ++g_wxGen;
+    tgk_dbg(@"[TGK][wx] schedule close gen=%d delay=%.1f", myGen, kWxDelay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kWxDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (myGen != g_wxGen) return;   // 已被新激活/取消覆盖
+        tgk_fireWxClose();
+    });
+}
+
+// A：复用 TrollOpen 关闭机制——找到 TrollOpen 浮窗（类名含 TOJB），调其关闭方法
+static void tgk_closeWxViaTrollOpen(void) {
+    @try {
+        __block BOOL done = NO;
+        enumerateAllWindows(^(UIWindow *w) {
+            if (done) return;
+            const char *cn = class_getName(object_getClass(w));
+            if (cn && strstr(cn, "TOJB")) {   // TrollOpen 浮窗
+                // 优先关（terminate 浮窗），其次最小化（保留进程=划后台）
+                if ([w respondsToSelector:@selector(closeCurrentFloatingWindow)]) {
+                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(closeCurrentFloatingWindow));
+                    done = YES;
+                    tgk_dbg(@"[TGK][wx] A closed TOJB window %s", cn);
+                } else if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
+                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
+                    done = YES;
+                    tgk_dbg(@"[TGK][wx] A minimized TOJB window %s", cn);
+                }
+            }
+        });
+        if (!done) {
+            tgk_dbg(@"[TGK][wx] A: no TOJB window, fallback kill");
+            tgk_wxKillApp();
+        }
+    } @catch (NSException *e) {
+        tgk_dbg(@"[TGK][wx] A exception %s", [[e description] UTF8String]);
+        tgk_wxKillApp();
+    }
+}
+
+// B：模拟手动划后台/上滑杀——从 SpringBoard 侧 suspend / kill 微信输入法进程
+static void tgk_wxKillApp(void) {
+    @try {
+        Class C = objc_getClass("SBApplicationController");
+        if (!C) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController class"); return; }
+        id ctrl = [C sharedInstance];
+        if (!ctrl) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController instance"); return; }
+        id app = [ctrl applicationWithBundleIdentifier:kWxBundle];
+        if (!app) { tgk_dbg(@"[TGK][wx] B: no SBApplication %s", [kWxBundle UTF8String]); return; }
+        // 划后台优先（suspend，保留进程），失败再杀
+        if ([app respondsToSelector:@selector(suspend)]) {
+            ((void (*)(id, SEL))objc_msgSend)(app, @selector(suspend));
+            tgk_dbg(@"[TGK][wx] B suspended %s", [kWxBundle UTF8String]);
+        } else if ([app respondsToSelector:@selector(killForSafety)]) {
+            ((void (*)(id, SEL))objc_msgSend)(app, @selector(killForSafety));
+            tgk_dbg(@"[TGK][wx] B killForSafety %s", [kWxBundle UTF8String]);
+        } else {
+            // 兜底：取 pid 直接 kill
+            pid_t pid = 0;
+            if ([app respondsToSelector:@selector(pid)]) {
+                pid = (pid_t)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(pid));
+            }
+            if (pid > 0) {
+                kill(pid, SIGKILL);
+                tgk_dbg(@"[TGK][wx] B kill pid=%d", (int)pid);
+            } else {
+                tgk_dbg(@"[TGK][wx] B: cannot kill (no pid / no method)");
+            }
+        }
+    } @catch (NSException *e) {
+        tgk_dbg(@"[TGK][wx] B exception %s", [[e description] UTF8String]);
+    }
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.15");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.17");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -396,6 +511,30 @@ static void reloadSettings(void) {
                 [tgk_targetClassNames(gr) UTF8String], wn);
     }
     if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
+    %orig;
+}
+%end
+
+/*
+ * 微信输入法（com.tencent.wetype）分屏自动关闭触发器。
+ * TrollOpen 的“跳转分屏”会把微信输入法作为浮窗/分屏前台激活，SBApplication 的
+ * setActivated: 会随之触发。我们据此安排 3 秒延迟关闭（见上方 tgk_scheduleWxClose）。
+ *   - 激活(arg1=YES)：调度一次延迟关闭（若 3s 内再次激活则重设计时）
+ *   - 失活(arg1=NO)：取消待触发的关闭（用户已切走，不必再关）
+ * 不动任何手势逻辑；纯增量监听。
+ */
+%hook SBApplication
+- (void)setActivated:(BOOL)arg1 {
+    NSString *bid = [self bundleIdentifier];
+    if (bid && [bid isEqualToString:kWxBundle]) {
+        if (arg1) {
+            tgk_dbg(@"[TGK][wx] %@ activated -> schedule", bid);
+            tgk_scheduleWxClose();
+        } else {
+            tgk_dbg(@"[TGK][wx] %@ deactivated -> cancel", bid);
+            tgk_cancelWxClose();
+        }
+    }
     %orig;
 }
 %end
