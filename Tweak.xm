@@ -648,6 +648,78 @@ static id tgk_findCloseTargetDeep(id obj, int depth) {
     return nil;
 }
 
+// v1.0.38：从根对象递归扫描 子视图+property+ivar（含父类链），找 TOJBClass012 关闭目标。
+// 关键修复：tgk_shouldSkipDescend 对 UIView 返回 YES 而停止下钻，导致 wetype 的 TOJBClass012
+// （挂在 TOJBClass022 的 UIView 容器 property 里，非直接子视图）够不到。此处不跳过 TOJB*/UIView，
+// 仅跳过 NSString/NSNumber 等叶子，用指针集合去重防环，深度受限(≤6)。命中后用 bundleID 二次确认 wetype。
+static id tgk_findCloseObjInTree(id root, NSMutableSet *seen, int depth) {
+    if (!root || depth > 6) return nil;
+    NSValue *ptr = [NSValue valueWithPointer:(__bridge const void *)root];
+    if ([seen containsObject:ptr]) return nil;
+    [seen addObject:ptr];
+    // 叶子值不递归（避免 NSString/NSNumber/集合等无限展开）
+    if ([root isKindOfClass:[NSString class]] || [root isKindOfClass:[NSNumber class]] ||
+        [root isKindOfClass:[NSValue class]] || [root isKindOfClass:[NSData class]] ||
+        [root isKindOfClass:[NSDate class]] || [root isKindOfClass:[NSArray class]] ||
+        [root isKindOfClass:[NSDictionary class]] || [root isKindOfClass:[NSSet class]] ||
+        [root isKindOfClass:[NSNull class]]) return nil;
+    Class c = object_getClass(root);
+    const char *cn = c ? class_getName(c) : NULL;
+    if (cn && strcmp(cn, "TOJBClass012") == 0) {
+        id b = nil;
+        @try { SEL bs = NSSelectorFromString(@"bundleID"); if ([root respondsToSelector:bs]) b = ((id (*)(id,SEL))objc_msgSend)(root, bs); } @catch (NSException *e) {}
+        NSString *bs = (b && [b isKindOfClass:[NSString class]]) ? b : nil;
+        if (bs) {
+            tgk_dbg(@"[TGK][wx] tree: TOJBClass012 bundle=%@ wetype=%d", bs, [bs isEqualToString:kWxBundle] ? 1 : 0);
+            if ([bs isEqualToString:kWxBundle]) return root;   // 确认 wetype → 收
+            // bundle 可读但非 wetype：继续找（本函数只扫 wetype 窗口，正常不会到这）
+        } else {
+            tgk_dbg(@"[TGK][wx] tree: TOJBClass012 bundle=nil (信任窗口范围)");
+            return root;  // 无 bundle 可读，信任 wetype 窗口范围
+        }
+    }
+    // 子视图
+    if ([root isKindOfClass:[UIView class]]) {
+        for (UIView *sub in [(UIView *)root subviews]) {
+            id r = tgk_findCloseObjInTree(sub, seen, depth + 1);
+            if (r) return r;
+        }
+    }
+    // property + ivar（含父类链）
+    Class cc = c;
+    while (cc && strcmp(class_getName(cc), "NSObject") != 0) {
+        unsigned pc = 0;
+        objc_property_t *props = class_copyPropertyList(cc, &pc);
+        for (unsigned i = 0; i < pc; i++) {
+            const char *pn = property_getName(props[i]);
+            @try {
+                id v = [root valueForKey:[NSString stringWithUTF8String:pn]];
+                if (v && v != root) {
+                    id r = tgk_findCloseObjInTree(v, seen, depth + 1);
+                    if (r) { free(props); return r; }
+                }
+            } @catch (NSException *e) {}
+        }
+        free(props);
+        unsigned ic = 0;
+        Ivar *ivs = class_copyIvarList(cc, &ic);
+        for (unsigned i = 0; i < ic; i++) {
+            Ivar iv = ivs[i];
+            const char *type = ivar_getTypeEncoding(iv);
+            if (type && type[0] == '@') {
+                id v = object_getIvar(root, iv);
+                if (v && v != root) {
+                    id r = tgk_findCloseObjInTree(v, seen, depth + 1);
+                    if (r) { free(ivs); return r; }
+                }
+            }
+        }
+        free(ivs);
+        cc = class_getSuperclass(cc);
+    }
+    return nil;
+}
+
 // 递归遍历视图树，找 class 名 == "TOJBClass012" 的实例（带 closeWindowWithoutTerminatingProcessImmediately 的浮窗内容视图）。
 // 关键修正（v1.0.32）：TOJBClass012 是 UIView 子类（有 layoutSubviews/hitTest:/didMoveToWindow），
 // 作为分屏浮窗的内容视图挂在分屏窗口 TOJBClass022 的子视图里；旧逻辑 tgk_shouldSkipDescend 跳过
@@ -746,7 +818,7 @@ static SEL tgk_bestCloseSel(Class c) {
 // splitBundleID 是 TrollOpen 记录"被管理 App"的 bundle 的属性，命中即确认是微信输入法。
 static BOOL tgk_objBundleIsWetype(id o) {
     if (!o) return NO;
-    NSArray *keys = @[@"splitBundleID", @"bundleIdentifier", @"floatingBundleID", @"pendingFullscreenBundleID"];
+    NSArray *keys = @[@"splitBundleID", @"bundleIdentifier", @"floatingBundleID", @"pendingFullscreenBundleID", @"bundleID"];
     for (NSString *k in keys) {
         SEL s = NSSelectorFromString(k);
         if ([o respondsToSelector:s]) {
@@ -1070,15 +1142,17 @@ static void tgk_closeWxViaTrollOpen(void) {
         if (!closed) {
             __block id deep = nil;
             if (tgkWxWin) {
-                deep = tgk_findCloseTargetDeep(tgkWxWin, 0);
+                deep = tgk_findCloseObjInTree(tgkWxWin, [NSMutableSet set], 0);
                 if (!deep && tgkWxWin.rootViewController)
-                    deep = tgk_findCloseTargetDeep(tgkWxWin.rootViewController, 0);
+                    deep = tgk_findCloseObjInTree(tgkWxWin.rootViewController, [NSMutableSet set], 0);
+                if (!deep && tgkWxWin.windowScene)
+                    deep = tgk_findCloseObjInTree(tgkWxWin.windowScene, [NSMutableSet set], 0);
             }
             if (!deep) { // 退化：所有 wetype 归属的 TOJB 浮窗（绝不波及其它 App 分屏）
                 enumerateAllWindows(^(UIWindow *w){
                     if (deep) return;
                     if (tgk_isWetypeSplitWindow(w)) {
-                        deep = tgk_findCloseTargetDeep(w, 0);
+                        deep = tgk_findCloseObjInTree(w, [NSMutableSet set], 0);
                     }
                 });
             }
@@ -1452,12 +1526,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.37");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.38");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.37");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.38");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
