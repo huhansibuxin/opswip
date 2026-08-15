@@ -564,6 +564,83 @@ static id tgk_findAnyTrollOpenCloseTarget(void) {
     return found;
 }
 
+// 深度搜索：从 obj 出发，枚举其 property + ivar，找到“响应关闭方法的对象”即返回。
+// 关键修正（v1.0.30）：关闭方法不在 window/VC 自身，而在它们某 property/ivar 持有的
+// TOJBClass012 实例上；旧逻辑只查自身漏掉。递归深度有限，且不再下钻 UIView 视图树
+// （避免无限遍历子视图），但会下钻 UIViewController/TOJB* 等控制器以查其属性。
+static BOOL tgk_shouldSkipDescend(id v) {
+    if (!v) return YES;
+    Class c = object_getClass(v);
+    const char *n = class_getName(c);
+    // 基础值/容器类不深入
+    if (strcmp(n, "NSString")==0 || strcmp(n, "NSNumber")==0 || strcmp(n, "NSValue")==0 ||
+        strcmp(n, "NSArray")==0 || strcmp(n, "NSMutableArray")==0 ||
+        strcmp(n, "NSDictionary")==0 || strcmp(n, "NSMutableDictionary")==0 ||
+        strcmp(n, "NSSet")==0 || strcmp(n, "NSMutableSet")==0 ||
+        strcmp(n, "NSData")==0 || strcmp(n, "NSDate")==0 || strcmp(n, "NSNull")==0 ||
+        strcmp(n, "__NSCFString")==0 || strcmp(n, "__NSCFArray")==0 || strcmp(n, "__NSCFDictionary")==0)
+        return YES;
+    // UIView 视图树庞大且管理器不住在子视图上，跳过下钻（仍会检查 UIView 自身是否响应）
+    if (strcmp(n, "UIView")==0 || strcmp(n, "UIImageView")==0 || strcmp(n, "UILabel")==0 ||
+        strcmp(n, "UIButton")==0 || strcmp(n, "UIScrollView")==0)
+        return YES;
+    return NO;
+}
+static id tgk_findCloseTargetDeep(id obj, int depth) {
+    if (!obj || depth > 4) return nil;
+    // 自身
+    SEL cs = tgk_bestCloseSel(object_getClass(obj));
+    if (cs && [obj respondsToSelector:cs]) return obj;
+    Class c = object_getClass(obj);
+    NSMutableArray *next = [NSMutableArray array];
+    // ① property（KVC 取值，包 @try 防副作用）；仅对象类型
+    unsigned pc = 0;
+    objc_property_t *props = class_copyPropertyList(c, &pc);
+    for (unsigned i = 0; i < pc; i++) {
+        const char *pn = property_getName(props[i]);
+        NSString *key = [NSString stringWithUTF8String:pn];
+        @try {
+            id v = [obj valueForKey:key];
+            if (v && v != obj) {
+                SEL vcs = tgk_bestCloseSel(object_getClass(v));
+                if (vcs && [v respondsToSelector:vcs]) {
+                    tgk_dbg(@"[TGK][wx] deep-reach: found %s via property %s (close sel %s)",
+                            class_getName(object_getClass(v)), pn, sel_getName(vcs));
+                    free(props); return v;
+                }
+                if (!tgk_shouldSkipDescend(v)) [next addObject:v];
+            }
+        } @catch (NSException *e) {}
+    }
+    free(props);
+    // ② ivar（直接读，无副作用）；仅对象类型
+    unsigned ic = 0;
+    Ivar *ivs = class_copyIvarList(c, &ic);
+    for (unsigned i = 0; i < ic; i++) {
+        Ivar iv = ivs[i];
+        const char *type = ivar_getTypeEncoding(iv);
+        if (type && type[0] == '@') {
+            id v = object_getIvar(obj, iv);
+            if (v && v != obj) {
+                SEL vcs = tgk_bestCloseSel(object_getClass(v));
+                if (vcs && [v respondsToSelector:vcs]) {
+                    tgk_dbg(@"[TGK][wx] deep-reach: found %s via ivar %s (close sel %s)",
+                            class_getName(object_getClass(v)), ivar_getName(iv), sel_getName(vcs));
+                    free(ivs); return v;
+                }
+                if (!tgk_shouldSkipDescend(v) && ![next containsObject:v]) [next addObject:v];
+            }
+        }
+    }
+    free(ivs);
+    // ③ 递归一层
+    for (id v in next) {
+        id r = tgk_findCloseTargetDeep(v, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
 // 已知 TrollOpen 关闭 selector（按"保进程"优先级精确匹配）。
 // 取自对 TrollOpenJB.dylib 的字符串提取：closeWindowWithoutTerminatingProcessImmediately
 // 等显式"不杀进程"，是用户硬指标（关分屏必须保 wetype 进程、下次语音不重跳）。
@@ -708,7 +785,34 @@ static void tgk_closeWxViaTrollOpen(void) {
                     class_getName(object_getClass(g_wxOpenSelf)), sel_getName(g_wxCloseSel));
             closed = YES;
         }
-        // ② 兜底：全类扫描找浮窗管理器单例（优先持有当前窗口/归属 wetype），调其关闭方法
+        // ② 深度搜索：从分屏窗口及其 rootVC 出发，枚举 property/ivar 找“持有关闭方法的
+        //    TOJBClass012 实例”（关闭方法不在 window/VC 自身，而在它们属性指向的管理器实例上）。
+        if (!closed) {
+            __block id deep = nil;
+            if (g_wxTargetWindow) {
+                deep = tgk_findCloseTargetDeep(g_wxTargetWindow, 0);
+                if (!deep && g_wxTargetWindow.rootViewController)
+                    deep = tgk_findCloseTargetDeep(g_wxTargetWindow.rootViewController, 0);
+            }
+            if (!deep) { // 退化：所有 TOJB 浮窗
+                enumerateAllWindows(^(UIWindow *w){
+                    if (deep) return;
+                    const char *cn = class_getName(object_getClass(w));
+                    if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn)) {
+                        deep = tgk_findCloseTargetDeep(w, 0);
+                    }
+                });
+            }
+            if (deep) {
+                SEL cs = tgk_bestCloseSel(object_getClass(deep));
+                if (cs && tgk_tryCloseSel(deep, cs)) {
+                    tgk_dbg(@"[TGK][wx] A closed %s via deep-reach sel %s (process kept)",
+                            class_getName(object_getClass(deep)), sel_getName(cs));
+                    closed = YES;
+                }
+            }
+        }
+        // ③ 兜底：全类扫描找浮窗管理器单例（优先持有当前窗口/归属 wetype），调其关闭方法
         if (!closed) {
             id mgr = tgk_findTrollOpenCloseManager();
             if (mgr) {
@@ -743,6 +847,24 @@ static void tgk_closeWxViaTrollOpen(void) {
                 UIWindow *w = g_wxTargetWindow;
                 tgk_dbg(@"[TGK][wx]   diag-win: %s rootVC=%s", class_getName(object_getClass(w)),
                          w.rootViewController ? class_getName(object_getClass(w.rootViewController)) : "(nil)");
+                // 枚举窗口与 rootVC 的属性：看哪个属性持有响应关闭方法的 TOJB 管理器实例
+                for (UIWindow *ww in @[w, w.rootViewController]) {
+                    if (!ww) continue;
+                    Class wc = object_getClass(ww);
+                    unsigned pc = 0;
+                    objc_property_t *props = class_copyPropertyList(wc, &pc);
+                    for (unsigned i = 0; i < pc; i++) {
+                        const char *pn = property_getName(props[i]);
+                        @try {
+                            id v = [ww valueForKey:[NSString stringWithUTF8String:pn]];
+                            const char *vn = v ? class_getName(object_getClass(v)) : "(nil)";
+                            SEL vcs = v ? tgk_bestCloseSel(object_getClass(v)) : NULL;
+                            tgk_dbg(@"[TGK][wx]   diag-prop(%s): %s -> %s %s",
+                                     class_getName(wc), pn, vn, vcs ? "(HAS close sel!)" : "");
+                        } @catch (NSException *e) {}
+                    }
+                    free(props);
+                }
                 UIViewController *vc = w.rootViewController;
                 while (vc) {
                     tgk_dbg(@"[TGK][wx]   diag-vc: %s presented=%s children=%lu",
@@ -757,6 +879,19 @@ static void tgk_closeWxViaTrollOpen(void) {
                         id d = ((id (*)(id,SEL))objc_msgSend)(ws, @selector(delegate));
                         tgk_dbg(@"[TGK][wx]   diag-scene-delegate: %s", d ? class_getName(object_getClass(d)) : "(nil)");
                     }
+                }
+                // 枚举 TOJBClass012 的类方法，找其单例访问器（若深度搜索仍漏）
+                Class tjb = objc_getClass("TOJBClass012");
+                if (tjb) {
+                    Class mc = objc_getMetaClass("TOJBClass012");
+                    unsigned mm = 0;
+                    Method *ms = class_copyMethodList(mc, &mm);
+                    NSMutableString *names = [NSMutableString stringWithString:@""];
+                    for (unsigned i = 0; i < mm; i++) {
+                        [names appendFormat:@" %s", sel_getName(method_getName(ms[i]))];
+                    }
+                    free(ms);
+                    tgk_dbg(@"[TGK][wx]   diag-TOJBClass012 classMethods:%@", names);
                 }
             } else {
                 tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil (window already gone?)");
@@ -985,12 +1120,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.29");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.30");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.29");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.30");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
