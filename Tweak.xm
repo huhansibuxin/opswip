@@ -5,6 +5,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <unistd.h>
 #include <stdarg.h>
+#include <time.h>
 #include <mach/mach.h>
 #import <signal.h>
 
@@ -226,6 +227,14 @@ static BOOL isRegionScreenshotWindowClass(const char *cn) {
            strstr(cn, "Region")     || strstr(cn, "Annotate")|| strstr(cn, "Editor")  ||
            strstr(cn, "Crop")       || strstr(cn, "TouchBlocker") || strstr(cn, "Select");
 }
+// TrollOpen 各类浮窗/全屏窗（混淆类 TOJB*、FullscreenTranslationFloatingWindow 等）。
+// 注意：全屏窗类名可能是 FullscreenTranslationFloatingWindow（不含 TOJB），故需多关键词覆盖。
+static BOOL tgk_isTrollOpenWindowClass(const char *cn) {
+    if (!cn) return NO;
+    return strstr(cn, "TOJB") || strstr(cn, "Troll") || strstr(cn, "Fullscreen") ||
+           strstr(cn, "MultiScreen") || strstr(cn, "Translation") ||
+           strstr(cn, "Floating") || strstr(cn, "Swap");
+}
 static NSString *tgk_targetClassNames(UIGestureRecognizer *gr) {
     NSMutableArray *names = [NSMutableArray array];
     @try {
@@ -363,9 +372,14 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
  * action 名、是否识别为区域截图、是否被禁用，确认放行/拦截判定是否命中。
  */
 static void tgk_dbg(NSString *fmt, ...) {
-    static int g_on = -1;
-    if (g_on == -1)
+    // 开关文件带 ~1s TTL 缓存：避免热路径（每个手势）每次 stat；创建/删除 tgk_debug_on 后约 1s 内生效。
+    static int g_on = 0;
+    static long g_ts = 0;
+    long now = (long)time(NULL);
+    if (now - g_ts > 1) {
         g_on = (access("/var/mobile/Library/tgk_debug_on", F_OK) == 0) ? 1 : 0;
+        g_ts = now;
+    }
     if (!g_on) return;
     va_list ap; va_start(ap, fmt);
     NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -414,15 +428,16 @@ static void reloadSettings(void) {
 //   不动的 setter + 钩 TOJB 浮窗 setHidden:（但分屏是 wetype 真实场景不是 TOJB 浮窗）
 //   → 两个触发器全没命中 → 任何模式都没效果。
 //
-// 本版触发（围绕“wetype 主程序进入前台”重建，双保险）：
-//   触发器②（主，iOS16 正确信号）：SBApplication setProcessState: —— 当 wetype 的
-//     processState 变成前台(foreground)时调度 3s 关闭；离开前台取消。这是 iOS16 上
-//     App 前后台变化的真实入口，suspended→activate 也走这里。
-//   触发器②兜底：保留 setActivated:/_setActivated:/setForeground:/_setForeground:
-//     （某些 iOS 版本仍会调用，钩上不亏，不存在的方法 Logos 静默跳过）。
-//   触发器①（浮窗，secondary）：UIWindow setHidden:/makeKeyAndVisible 检测 TOJB 浮窗出现
-//     （覆盖“TrollOpen 自画浮窗”那一路分屏，若以后走这条也能接住）。常驻控制窗快照排除、
-//     截图浮窗按类名排除，防误伤。
+// 本版触发（主信号从“猜测 wetype 前台”改为“直接 hook TrollOpen 打开全屏方法”，确定性高）：
+//   触发器③（主，ground-truth）：运行时定位 TrollOpen 混淆类(TOJB*)，swizzle 其
+//     handleKeyboardFullscreenButtonTap: / showWithBundleIDForMultiScreenSwap: /
+//     performMultiScreenSwapToFullscreen。用户点开全屏的那一下必调到其中之一 → 调度 3s 关闭。
+//     无论分屏最终是 wetype 前台 App 还是 TOJB 浮窗，此信号 100% 命中，且 swizzle 保原方法不崩。
+//   触发器②（兜底，iOS16 前台信号）：SBApplication setProcessState: —— wetype processState
+//     变前台(foreground)时调度；离开取消。再加 setActivated:/_setActivated:/setForeground:/_setForeground: 兜底。
+//   触发器①（浮窗，secondary）：UIWindow setHidden:/makeKeyAndVisible 检测 TOJB 浮窗出现。
+//     常驻控制窗快照排除、截图浮窗按类名排除，防误伤。
+//   三条任一命中即调度；多命中只是重置 3s 计时，无害。
 //   延迟 kWxDelay 秒（默认 3s，留足语音初始化）再关，等价“全屏跳转只生效一次”，
 //   避免 TrollOpen 自带回调关闭 1~2s 太短导致语音没初始化→下次又重跳的死循环。
 //   ★ 用户侧配合：请在 TrollOpen 里把“回调关闭(fullscreenCallbackAutoCloseFloatingEnabled)”
@@ -481,12 +496,20 @@ static void tgk_closeWxViaTrollOpen(void) {
             if (done) return;
             const char *cn = class_getName(object_getClass(w));
             // 只动 TrollOpen 浮窗；截图/裁剪类浮窗排除（绝不误伤区域截图）
-            if (cn && strstr(cn, "TOJB") && !isRegionScreenshotWindowClass(cn)) {
-                // 只用 minimize（保留进程=划后台、分屏收起）；不用 close（可能 terminate 主程序）
-                if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
-                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
-                    done = YES;
-                    tgk_dbg(@"[TGK][wx] A minimized TOJB window %s (process kept)", cn);
+            if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn)) {
+                // 调 TrollOpen 自己的收起方法（都保留进程=划后台、分屏收起）；
+                // 按顺序尝试，命中第一个响应的即用。绝不调可能 terminate 主程序的 close。
+                SEL cs[] = { @selector(minimizeCurrentFloatingWindow),
+                             @selector(closeCurrentFloatingWindow),
+                             @selector(closeWindowWithoutTerminatingProcessImmediately) };
+                for (int k = 0; k < 3; k++) {
+                    if ([w respondsToSelector:cs[k]]) {
+                        ((void (*)(id, SEL))objc_msgSend)(w, cs[k]);
+                        done = YES;
+                        tgk_dbg(@"[TGK][wx] A closed TOJB window %s via %s (process kept)",
+                                cn, sel_getName(cs[k]));
+                        break;
+                    }
                 }
             }
         };
@@ -529,21 +552,87 @@ static void tgk_wxSuspendApp(void) {
     }
 }
 
+// ===================== 运行时定位并勾住 TrollOpen“打开全屏/分屏”的方法 =====================
+// 这是最确定的触发信号：无论分屏最终是“wetype 前台 App”还是“TOJB 浮窗”，
+// 用户点开全屏的那一下一定会调到 TrollOpen 的这几个方法。直接 hook 它们，命中即调度关闭。
+// 用 method_exchangeImplementations（swizzle）保原方法，绝不丢原行为、不崩。
+static void tgk_wxOpenRepl0(id self, SEL _cmd);
+static void tgk_wxOpenRepl1(id self, SEL _cmd, id a);
+
+static SEL tgk_wxOrigSel(SEL _cmd) {
+    return NSSelectorFromString([NSString stringWithFormat:@"tgk_orig_%@", NSStringFromSelector(_cmd)]);
+}
+static void tgk_wxCallOpenRepl(id self, SEL _cmd, id a, BOOL hasArg) {
+    SEL origSel = tgk_wxOrigSel(_cmd);
+    // 先调原方法（让 TrollOpen 正常打开全屏），再调度 3s 关闭
+    if (hasArg) ((void(*)(id,SEL,id))objc_msgSend)(self, origSel, a);
+    else        ((void(*)(id,SEL))objc_msgSend)(self, origSel);
+    tgk_dbg(@"[TGK][wx] TRIGGER=openFullscreen %s -> schedule", class_getName(object_getClass(self)));
+    tgk_scheduleWxClose();
+}
+static void tgk_wxOpenRepl0(id self, SEL _cmd)                  { tgk_wxCallOpenRepl(self, _cmd, nil, NO); }
+static void tgk_wxOpenRepl1(id self, SEL _cmd, id a)           { tgk_wxCallOpenRepl(self, _cmd, a, YES); }
+
+// 对某个类把 sel 换成我们的 repl（原方法保留在 tgk_orig_<sel> 下）
+static void tgk_swizzleOpen(Class cls, SEL sel) {
+    if (!cls || !sel || class_isMetaClass(cls)) return;
+    if (!class_respondsToSelector(cls, sel)) return;
+    SEL origSel = tgk_wxOrigSel(sel);
+    if (class_respondsToSelector(cls, origSel)) return;  // 已 swizzle，跳过
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    const char *types = method_getTypeEncoding(m);
+    IMP repl = (method_getNumberOfArguments(m) == 3) ? (IMP)tgk_wxOpenRepl1 : (IMP)tgk_wxOpenRepl0;
+    if (!class_addMethod(cls, origSel, repl, types)) return;   // origSel 暂存 repl IMP
+    Method mOrig = class_getInstanceMethod(cls, origSel);
+    method_exchangeImplementations(m, mOrig);                  // 交换：sel→repl，origSel→原IMP
+}
+
+// 扫描 TrollOpen 混淆类（类名含 TOJB），勾住其“打开全屏”方法
+static void tgk_hookTrollOpenOpen(void) {
+    NSArray *openSels = @[@"handleKeyboardFullscreenButtonTap:",
+                          @"showWithBundleIDForMultiScreenSwap:",
+                          @"performMultiScreenSwapToFullscreen"];
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *buf = (Class*)malloc(n * sizeof(Class));
+    if (!buf) return;
+    objc_getClassList(buf, n);
+    int hooked = 0;
+    for (int i = 0; i < n; i++) {
+        Class c = buf[i];
+        if (!c || class_isMetaClass(c)) continue;
+        const char *nm = class_getName(c);
+        if (!nm || !strstr(nm, "TOJB")) continue;   // 只扫 TrollOpen 混淆类，快且安全
+        for (NSString *s in openSels) {
+            SEL sel = NSSelectorFromString(s);
+            if (class_respondsToSelector(c, sel)) {
+                tgk_swizzleOpen(c, sel);
+                hooked++;
+                tgk_dbg(@"[TGK][wx] hooked open %s %s", nm, [s UTF8String]);
+            }
+        }
+    }
+    free(buf);
+    tgk_dbg(@"[TGK][wx] open-hook scan done, hooked=%d", hooked);
+}
+
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.22");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.23");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         reloadSettings();
+        tgk_hookTrollOpenOpen();   // 运行时勾住 TrollOpen 打开全屏的方法（主触发）
         enumerateAllWindows(^(UIWindow *w) {
             const char *cn = class_getName(object_getClass(w));
-            if (cn && strstr(cn, "TOJB")) [g_wxPersistentTOJB addObject:w];
+            if (cn && tgk_isTrollOpenWindowClass(cn)) [g_wxPersistentTOJB addObject:w];
         });
         g_wxWindowTriggerReady = YES;
         tgk_dbg(@"[TGK][wx] window trigger armed; persistent TOJB snapshots=%lu",
@@ -633,7 +722,7 @@ static BOOL tgk_wxProcessStateForeground(id state) {
 static void tgk_wxWindowBecameVisible(UIWindow *w) {
     if (!g_wxWindowTriggerReady) return;
     const char *cn = class_getName(object_getClass(w));
-    if (cn && strstr(cn, "TOJB") &&
+    if (cn && tgk_isTrollOpenWindowClass(cn) &&
         ![g_wxPersistentTOJB containsObject:w] && !isRegionScreenshotWindowClass(cn)) {
         [g_wxVisibleTOJB addObject:w];
         g_wxTargetWindow = w;   // 记录具体分屏窗口，供精准关闭
