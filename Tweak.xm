@@ -13,9 +13,7 @@
 // 判据一律走合法类名/selector，绝不反引用不可信指针（见 MEMORY 铁律）。
 @interface SBApplication : NSObject
 - (NSString *)bundleIdentifier;
-- (void)suspend;
-- (void)killForSafety;
-- (NSInteger)pid;
+- (void)suspend;   // 划后台（保留进程）——唯一需要的动作，绝不杀
 @end
 
 @interface SBApplicationController : NSObject
@@ -385,12 +383,15 @@ static void reloadSettings(void) {
 //   延迟 kWxDelay 秒（让语音初始化完）再关闭分屏，等价“全屏跳转只生效一次”，
 //   避免 TrollOpen 自带“回调关闭”1~2s 太短导致语音未初始化→下次又重跳的死循环。
 // 关闭方式（设置 wxCloseMode 切换）：
-//   A=NO：复用 TrollOpen 自身关闭机制（找到 TOJB 浮窗对象，调其
-//         closeCurrentFloatingWindow / minimizeCurrentFloatingWindow，保留进程=划后台）。
-//   B=YES：模拟手动划后台/上滑杀——从 SpringBoard 侧 suspend / kill 微信输入法进程。
+//   核心前提：微信输入法必须“后台运行”才能保住语音初始化状态，
+//   下次点语音按钮才不会重新跳分屏。因此两种模式都**只划后台、绝不杀进程**。
+//   A=NO：复用 TrollOpen 自身关闭机制（找到 TOJB 浮窗对象，优先 minimize 保留进程，
+//         其次 close）。分屏收起、进程保留。
+//   B=YES：模拟手动划后台——从 SpringBoard 侧对微信输入法 SBApplication 调 suspend，
+//         仅收起到后台、进程保留，绝不 kill。
 
 static void tgk_closeWxViaTrollOpen(void);  // 前向声明
-static void tgk_wxKillApp(void);            // 前向声明
+static void tgk_wxSuspendApp(void);         // 前向声明（B：划后台，不杀）
 
 // 取消所有待触发的计时（作废当前代际）
 static void tgk_cancelWxClose(void) {
@@ -400,8 +401,8 @@ static void tgk_cancelWxClose(void) {
 // 触发关闭（3s 后由 dispatch 回调调用，已校验代际）
 static void tgk_fireWxClose(void) {
     if (!g_wxAutoClose) return;
-    tgk_dbg(@"[TGK][wx] fire close killMode=%d", g_wxKillMode);
-    if (g_wxKillMode) tgk_wxKillApp();
+    tgk_dbg(@"[TGK][wx] fire close suspendMode=%d", g_wxKillMode);
+    if (g_wxKillMode) tgk_wxSuspendApp();
     else              tgk_closeWxViaTrollOpen();
 }
 
@@ -417,7 +418,9 @@ static void tgk_scheduleWxClose(void) {
     });
 }
 
-// A：复用 TrollOpen 关闭机制——找到 TrollOpen 浮窗（类名含 TOJB），调其关闭方法
+// A：复用 TrollOpen 关闭机制——找到 TrollOpen 浮窗（类名含 TOJB），调其关闭方法。
+//   前提：微信输入法必须后台运行保留进程，故优先 minimize（最小化=收起分屏、进程保留），
+//   其次 close。找不到浮窗/异常都**只记日志、绝不杀进程**。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         __block BOOL done = NO;
@@ -425,30 +428,32 @@ static void tgk_closeWxViaTrollOpen(void) {
             if (done) return;
             const char *cn = class_getName(object_getClass(w));
             if (cn && strstr(cn, "TOJB")) {   // TrollOpen 浮窗
-                // 优先关（terminate 浮窗），其次最小化（保留进程=划后台）
-                if ([w respondsToSelector:@selector(closeCurrentFloatingWindow)]) {
+                // 优先最小化（保留进程=划后台，分屏收起），其次关闭
+                if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
+                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
+                    done = YES;
+                    tgk_dbg(@"[TGK][wx] A minimized TOJB window %s (process kept)", cn);
+                } else if ([w respondsToSelector:@selector(closeCurrentFloatingWindow)]) {
                     ((void (*)(id, SEL))objc_msgSend)(w, @selector(closeCurrentFloatingWindow));
                     done = YES;
                     tgk_dbg(@"[TGK][wx] A closed TOJB window %s", cn);
-                } else if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
-                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
-                    done = YES;
-                    tgk_dbg(@"[TGK][wx] A minimized TOJB window %s", cn);
                 }
             }
         });
         if (!done) {
-            tgk_dbg(@"[TGK][wx] A: no TOJB window, fallback kill");
-            tgk_wxKillApp();
+            // 没找到 TOJB 浮窗：说明分屏可能已被 Open 自己收起或尚未成型。
+            // 不杀进程——记日志即可，等待下一次激活重新调度。
+            tgk_dbg(@"[TGK][wx] A: no TOJB window found, skip (no kill)");
         }
     } @catch (NSException *e) {
-        tgk_dbg(@"[TGK][wx] A exception %s", [[e description] UTF8String]);
-        tgk_wxKillApp();
+        // 异常也绝不杀：只记录，保住进程。
+        tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
     }
 }
 
-// B：模拟手动划后台/上滑杀——从 SpringBoard 侧 suspend / kill 微信输入法进程
-static void tgk_wxKillApp(void) {
+// B：模拟手动划后台——从 SpringBoard 侧对微信输入法 SBApplication 调 suspend，
+//   仅收起到后台、进程保留。绝不 kill（杀进程会丢掉语音初始化，导致下次又重跳）。
+static void tgk_wxSuspendApp(void) {
     @try {
         Class C = %c(SBApplicationController);   // 运行时取类，无链接依赖
         if (!C) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController class"); return; }
@@ -458,34 +463,21 @@ static void tgk_wxKillApp(void) {
                                                       @selector(applicationWithBundleIdentifier:),
                                                       kWxBundle);
         if (!app) { tgk_dbg(@"[TGK][wx] B: no SBApplication %s", [kWxBundle UTF8String]); return; }
-        // 划后台优先（suspend，保留进程），失败再杀
+        // 唯一动作：划后台保留进程。suspend 不可用时什么都不做（绝不杀）。
         if ([app respondsToSelector:@selector(suspend)]) {
             ((void (*)(id, SEL))objc_msgSend)(app, @selector(suspend));
-            tgk_dbg(@"[TGK][wx] B suspended %s", [kWxBundle UTF8String]);
-        } else if ([app respondsToSelector:@selector(killForSafety)]) {
-            ((void (*)(id, SEL))objc_msgSend)(app, @selector(killForSafety));
-            tgk_dbg(@"[TGK][wx] B killForSafety %s", [kWxBundle UTF8String]);
+            tgk_dbg(@"[TGK][wx] B suspended %s (process kept, no kill)", [kWxBundle UTF8String]);
         } else {
-            // 兜底：取 pid 直接 kill
-            pid_t pid = 0;
-            if ([app respondsToSelector:@selector(pid)]) {
-                pid = (pid_t)((NSInteger (*)(id, SEL))objc_msgSend)(app, @selector(pid));
-            }
-            if (pid > 0) {
-                kill(pid, SIGKILL);
-                tgk_dbg(@"[TGK][wx] B kill pid=%d", (int)pid);
-            } else {
-                tgk_dbg(@"[TGK][wx] B: cannot kill (no pid / no method)");
-            }
+            tgk_dbg(@"[TGK][wx] B: suspend not available, skip (no kill)");
         }
     } @catch (NSException *e) {
-        tgk_dbg(@"[TGK][wx] B exception %s", [[e description] UTF8String]);
+        tgk_dbg(@"[TGK][wx] B exception %s (no kill)", [[e description] UTF8String]);
     }
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.17");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.18");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
