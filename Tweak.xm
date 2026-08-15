@@ -516,8 +516,6 @@ static id tgk_findCloseTargetInChain(id obj) {
                 for (int i = 0; i < 3; i++) if ([ch respondsToSelector:cs[i]]) return ch;
             vc = vc.presentedViewController;
         }
-        id del = [(UIWindow *)obj delegate];
-        if (del) for (int i = 0; i < 3; i++) if ([del respondsToSelector:cs[i]]) return del;
     }
     return nil;
 }
