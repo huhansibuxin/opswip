@@ -673,6 +673,50 @@ static void tgk_diagSubviews(UIView *v, int depth) {
     for (UIView *s in [v subviews]) tgk_diagSubviews(s, depth + 1);
 }
 
+// v1.0.36 诊断：dump 某窗口及其 rootVC 的全部属性（NSString/NSNumber 取值，对象类型取类名），
+// 目的：找 wetype 分屏窗口 与 微信/抖音分屏窗口 在对象层面的【区分特征】。
+// 本机 bundle 检测全返回 0、打开钩死钩、process/frontmost 不触发，只能靠属性层面差异识别 wetype。
+static void tgk_diagWindowProps(UIWindow *w) {
+    if (!w) return;
+    Class c = object_getClass(w);
+    tgk_dbg(@"[TGK][diag-win] window=%s", class_getName(c));
+    unsigned pc = 0;
+    objc_property_t *props = class_copyPropertyList(c, &pc);
+    for (unsigned i = 0; i < pc; i++) {
+        const char *pn = property_getName(props[i]);
+        @try {
+            id v = [w valueForKey:[NSString stringWithUTF8String:pn]];
+            if ([v isKindOfClass:[NSString class]])
+                tgk_dbg(@"[TGK][diag-win]   prop %s = \"%@\"", pn, (NSString *)v);
+            else if ([v isKindOfClass:[NSNumber class]])
+                tgk_dbg(@"[TGK][diag-win]   prop %s = (num)%@", pn, v);
+            else if (v)
+                tgk_dbg(@"[TGK][diag-win]   prop %s = (obj)%s", pn, class_getName(object_getClass(v)));
+        } @catch (NSException *e) {}
+    }
+    free(props);
+    id rvc = w.rootViewController;
+    if (rvc) {
+        Class rc = object_getClass(rvc);
+        tgk_dbg(@"[TGK][diag-win] rootVC=%s", class_getName(rc));
+        unsigned rpc = 0;
+        objc_property_t *rprops = class_copyPropertyList(rc, &rpc);
+        for (unsigned i = 0; i < rpc; i++) {
+            const char *pn = property_getName(rprops[i]);
+            @try {
+                id v = [rvc valueForKey:[NSString stringWithUTF8String:pn]];
+                if ([v isKindOfClass:[NSString class]])
+                    tgk_dbg(@"[TGK][diag-win]   rootVC prop %s = \"%@\"", pn, (NSString *)v);
+                else if ([v isKindOfClass:[NSNumber class]])
+                    tgk_dbg(@"[TGK][diag-win]   rootVC prop %s = (num)%@", pn, v);
+                else if (v)
+                    tgk_dbg(@"[TGK][diag-win]   rootVC prop %s = (obj)%s", pn, class_getName(object_getClass(v)));
+            } @catch (NSException *e) {}
+        }
+        free(rprops);
+    }
+}
+
 // 已知 TrollOpen 关闭 selector（按"保进程"优先级精确匹配）。
 // 取自对 TrollOpenJB.dylib 的字符串提取：closeWindowWithoutTerminatingProcessImmediately
 // 等显式"不杀进程"，是用户硬指标（关分屏必须保 wetype 进程、下次语音不重跳）。
@@ -1392,12 +1436,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.35");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.36");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.35");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.36");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
@@ -1509,6 +1553,7 @@ static void tgk_wxWindowBecameVisible(UIWindow *w) {
         g_wxTargetWindow = w;   // 记录具体分屏窗口，供精准关闭
         g_wxCloseView = tgk_findCloseViewInSubviews(w, 0);  // 同时捕获子视图里的 TOJBClass012 关闭目标
         tgk_dbg(@"[TGK][wx] trigger=window shown %s (wetypeGuess=%d) -> schedule", cn, wetypeWin);
+        tgk_diagWindowProps(w);   // v1.0.36 诊断：dump 属性找 wetype 区分特征
         tgk_scheduleWxClose();
     }
 }
