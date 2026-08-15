@@ -53,7 +53,7 @@ static BOOL g_disableTap  = NO;
 static NSString *const kWxAutoCloseKey = @"wxKeyboardAutoClose";  // 总开关，默认 ON
 static NSString *const kWxCloseModeKey = @"wxCloseMode";          // NO=复用TrollOpen关闭(A) YES=杀进程/划后台(B)
 static NSString *const kWxBundle       = @"com.tencent.wetype";   // 微信输入法 bundle id
-static const  NSTimeInterval kWxDelay  = 3.0;                     // 分屏出现后延迟秒数（原始回调关闭 1~2s 太短，语音没初始化完）
+static const  NSTimeInterval kWxDelay  = 4.0;                     // 分屏出现后延迟秒数（原始回调关闭 1~2s 太短，语音没初始化完；分屏浮窗加载更慢故给 4s）
 static BOOL      g_wxAutoClose = YES;
 static BOOL      g_wxKillMode  = NO;
 static int       g_wxGen       = 0;   // 计时代际令牌：每次触发/取消 +1，作废旧的待触发计时
@@ -446,16 +446,17 @@ static void reloadSettings(void) {
 // 关闭方式（设置 wxCloseMode 切换）：
 //   核心前提：微信输入法必须“后台运行”才能保住语音初始化状态，
 //   下次点语音按钮才不会重新跳分屏。因此两种模式都**只划后台、绝不杀进程**。
-//   A=NO：复用 TrollOpen 浮窗收起（只 minimize 保留进程）+ 直接 suspend 微信输入法主程序。
-//         双保险：最终都落到 suspend 主程序，确保主程序退到后台、进程保留。
-//   B=YES：模拟手动"上滑/按 Home 切后台"——从 SpringBoard 侧对微信输入法 SBApplication
-//         调 suspend。经检索确认：suspend = 把 App 送进后台(Background/Suspended)、
-//         进程与内存状态都保留(再打开仍是原页面)，等价于手动上滑回主屏/按 Home，
-//         **绝不是杀进程**。注意区分：多任务卡片上滑松手 / killForSafety / kill(pid)
-//         = 杀进程(Not Running)，会丢掉语音初始化，导致下次又重跳 —— 严禁使用。
+//   A=NO（默认）：调 TrollOpen 自己的收起方法关掉分屏浮窗（沿 窗口→VC链→delegate 找
+//         真正响应 closeWindowWithoutTerminatingProcessImmediately/minimizeCurrentFloatingWindow
+//         的对象再调；这些方法内部会把 wetype 干净退后台、进程保留，与全屏 callback 关闭
+//         同一套逻辑）+ 再补一刀把 wetype 主程序退后台（双保险，绝不杀）。
+//   B=YES：只把微信输入法主程序退后台、不碰浮窗（仍只划后台绝不杀）。
+//   关键教训（v1.0.23→v1.0.24）：关闭 selector 在 TrollOpen 浮窗“控制器”上、不在 UIWindow 上；
+//   iOS16 上 SBApplication 没有 suspend selector，需用 SBMainWorkspace.deactivateApplication:
+//   等可用路径。两者都打日志，便于定位。
 
 static void tgk_closeWxViaTrollOpen(void);  // 前向声明
-static void tgk_wxSuspendApp(void);         // 前向声明（B：划后台，不杀）
+static void tgk_wxBackgroundWetype(void);   // 前向声明（B：划后台，不杀）
 
 // 取消所有待触发的计时（作废当前代际）
 static void tgk_cancelWxClose(void) {
@@ -466,7 +467,7 @@ static void tgk_cancelWxClose(void) {
 static void tgk_fireWxClose(void) {
     if (!g_wxAutoClose) return;
     tgk_dbg(@"[TGK][wx] fire close suspendMode=%d", g_wxKillMode);
-    if (g_wxKillMode) tgk_wxSuspendApp();
+    if (g_wxKillMode) tgk_wxBackgroundWetype();
     else              tgk_closeWxViaTrollOpen();
 }
 
@@ -482,73 +483,121 @@ static void tgk_scheduleWxClose(void) {
     });
 }
 
-// A：复用 TrollOpen 关闭机制——先收起 TrollOpen 浮窗（类名含 TOJB），再确保微信输入法
-//   主程序退到后台保留进程。核心诉求（老板硬指标）：微信输入法主程序必须"安全活着到后台"，
-//   语音初始化才不丢、下次点语音才不重跳。因此本函数**最终都落到 tgk_wxSuspendApp()**
-//   （=直接 suspend wetype 主程序）。浮窗只做 minimize（明确保留进程=划后台收起分屏），
-//   绝不用可能 terminate 主程序的 close。找不到浮窗也照常 suspend 主程序（双保险）。
+// ============ 关闭分屏浮窗：关键修正（v1.0.24）============
+// v1.0.23 死穴：在 UIWindow 上直接调 minimizeCurrentFloatingWindow / closeWindow...，
+// 但这些 selector 实际在 TrollOpen 的浮窗控制器(VC/全屏窗自己)上，UIWindow 不响应
+// → "no TOJB window minimized"，浮窗永远关不掉；且 backup 用 SBApplication suspend，
+// iOS16 上 suspend selector 不存在 → 空操作 → wetype 没被干净退后台 → 语音初始化
+// 状态没留住 → 下次点语音又重跳（对比全屏模式：全屏时 iOS 自己把 wetype 退后台，所以不重弹）。
+// 修正：① 沿 窗口→rootViewController→presented→childVC→delegate 链找“真正响应关闭
+//       selector 的对象”，调 TrollOpen 自己的收起（它内部会把 wetype 干净退后台、进程保留，
+//       与全屏 callback 关闭是同一套能用的逻辑）；找不到就全局再扫一遍所有窗口的 VC 链。
+//       ② backup 退后台改用 iOS16 可用的候选并打日志，便于定位。
+
+static SEL tgk_closeSelArr[3] = {0};
+static SEL *tgk_closeSels(void) {
+    if (!tgk_closeSelArr[0]) {
+        tgk_closeSelArr[0] = @selector(closeWindowWithoutTerminatingProcessImmediately);
+        tgk_closeSelArr[1] = @selector(minimizeCurrentFloatingWindow);
+        tgk_closeSelArr[2] = @selector(closeCurrentFloatingWindow);
+    }
+    return tgk_closeSelArr;
+}
+// 在某个对象及其“浮窗 VC 链”上找第一个能关分屏的对象
+static id tgk_findCloseTargetInChain(id obj) {
+    if (!obj) return nil;
+    SEL *cs = tgk_closeSels();
+    for (int i = 0; i < 3; i++) if ([obj respondsToSelector:cs[i]]) return obj;
+    if ([obj isKindOfClass:[UIWindow class]]) {
+        UIViewController *vc = [(UIWindow *)obj rootViewController];
+        while (vc) {
+            for (int i = 0; i < 3; i++) if ([vc respondsToSelector:cs[i]]) return vc;
+            for (UIViewController *ch in vc.childViewControllers)
+                for (int i = 0; i < 3; i++) if ([ch respondsToSelector:cs[i]]) return ch;
+            vc = vc.presentedViewController;
+        }
+        id del = [(UIWindow *)obj delegate];
+        if (del) for (int i = 0; i < 3; i++) if ([del respondsToSelector:cs[i]]) return del;
+    }
+    return nil;
+}
+// 全局找 TrollOpen 分屏关闭目标：优先具体记录的窗口，其次所有 TOJB 浮窗，最后兜底扫全部窗口 VC 链
+static id tgk_findAnyTrollOpenCloseTarget(void) {
+    __block id found = nil;
+    if (g_wxTargetWindow) found = tgk_findCloseTargetInChain(g_wxTargetWindow);
+    if (!found) {
+        enumerateAllWindows(^(UIWindow *w){
+            if (found) return;
+            const char *cn = class_getName(object_getClass(w));
+            if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn))
+                found = tgk_findCloseTargetInChain(w);
+        });
+    }
+    if (!found) {
+        enumerateAllWindows(^(UIWindow *w){ if (!found) found = tgk_findCloseTargetInChain(w); });
+    }
+    return found;
+}
+
+// A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
+//   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记日志，绝不杀进程。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
-        __block BOOL done = NO;
-        // 尝试关闭"窗口触发器记录到的具体分屏窗口"（最精准，不会误关别的控制窗）
-        UIWindow *tw = g_wxTargetWindow;   // 读弱引用并强持有本作用域
-        void (^tryClose)(UIWindow *) = ^(UIWindow *w) {
-            if (done) return;
-            const char *cn = class_getName(object_getClass(w));
-            // 只动 TrollOpen 浮窗；截图/裁剪类浮窗排除（绝不误伤区域截图）
-            if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn)) {
-                // 调 TrollOpen 自己的收起方法（都保留进程=划后台、分屏收起）；
-                // 按顺序尝试，命中第一个响应的即用。绝不调可能 terminate 主程序的 close。
-                SEL cs[] = { @selector(minimizeCurrentFloatingWindow),
-                             @selector(closeCurrentFloatingWindow),
-                             @selector(closeWindowWithoutTerminatingProcessImmediately) };
-                for (int k = 0; k < 3; k++) {
-                    if ([w respondsToSelector:cs[k]]) {
-                        ((void (*)(id, SEL))objc_msgSend)(w, cs[k]);
-                        done = YES;
-                        tgk_dbg(@"[TGK][wx] A closed TOJB window %s via %s (process kept)",
-                                cn, sel_getName(cs[k]));
-                        break;
-                    }
+        id target = tgk_findAnyTrollOpenCloseTarget();
+        if (target) {
+            SEL *cs = tgk_closeSels();
+            BOOL closed = NO;
+            for (int k = 0; k < 3; k++) {
+                if ([target respondsToSelector:cs[k]]) {
+                    ((void (*)(id, SEL))objc_msgSend)(target, cs[k]);
+                    tgk_dbg(@"[TGK][wx] A closed %s via %s (process kept)",
+                            class_getName(object_getClass(target)), sel_getName(cs[k]));
+                    closed = YES; break;
                 }
             }
-        };
-        if (tw) tryClose(tw);
-        // 兜底：具体窗口已不在，则扫描可见 TOJB 浮窗（非截图类）关闭第一个
-        if (!done) {
-            enumerateAllWindows(^(UIWindow *w) { tryClose(w); });
+            if (!closed) tgk_dbg(@"[TGK][wx] A: target %s has no close sel",
+                                 class_getName(object_getClass(target)));
+        } else {
+            tgk_dbg(@"[TGK][wx] A: NO close target found (window gone or not a TOJB floating window)");
         }
-        // 双保险：无论浮窗是否收起，确保微信输入法主程序退到后台、进程保留（核心诉求）
-        tgk_wxSuspendApp();
-        if (!done) tgk_dbg(@"[TGK][wx] A: no TOJB window minimized, but suspended app anyway");
+        // 双保险：确保 wetype 主程序退后台、进程保留（核心诉求：语音初始化状态留住，下次不重跳）
+        tgk_wxBackgroundWetype();
     } @catch (NSException *e) {
-        // 异常也绝不杀：只记录，保住进程。
         tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
     }
 }
 
-// B：模拟手动"上滑/按 Home 切后台"（经检索确认的标准做法）。
-//   对微信输入法 SBApplication 调 suspend —— 送进后台、进程保留。
-//   唯一动作、绝不 kill。杀进程会丢掉语音初始化 → 下次又重跳，严禁。
-static void tgk_wxSuspendApp(void) {
+// B / 双保险：把微信输入法主程序干净退后台（保留进程，绝不杀）。
+// 优先靠 TrollOpen 自己的收起已处理；这里补一刀可用的后台化方式并打日志以定位 iOS16 可用 API。
+static void tgk_wxBackgroundWetype(void) {
     @try {
         Class C = %c(SBApplicationController);   // 运行时取类，无链接依赖
-        if (!C) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController class"); return; }
+        if (!C) { tgk_dbg(@"[TGK][wx] bg: no SBApplicationController"); return; }
         id ctrl = ((id (*)(Class, SEL))objc_msgSend)(C, @selector(sharedInstance));
-        if (!ctrl) { tgk_dbg(@"[TGK][wx] B: no SBApplicationController instance"); return; }
+        if (!ctrl) { tgk_dbg(@"[TGK][wx] bg: no controller instance"); return; }
         id app = ((id (*)(id, SEL, id))objc_msgSend)(ctrl,
                                                       @selector(applicationWithBundleIdentifier:),
                                                       kWxBundle);
-        if (!app) { tgk_dbg(@"[TGK][wx] B: no SBApplication %s", [kWxBundle UTF8String]); return; }
-        // 唯一动作：划后台保留进程。suspend 不可用时什么都不做（绝不杀）。
+        if (!app) { tgk_dbg(@"[TGK][wx] bg: no SBApplication %s", [kWxBundle UTF8String]); return; }
+        // 候选①：老系统 suspend
         if ([app respondsToSelector:@selector(suspend)]) {
             ((void (*)(id, SEL))objc_msgSend)(app, @selector(suspend));
-            tgk_dbg(@"[TGK][wx] B suspended %s (process kept, no kill)", [kWxBundle UTF8String]);
-        } else {
-            tgk_dbg(@"[TGK][wx] B: suspend not available, skip (no kill)");
+            tgk_dbg(@"[TGK][wx] bg: suspend ok (process kept)");
+            return;
         }
+        // 候选②：SBMainWorkspace 退前台 App（iOS16 常见可用路径）
+        Class W = %c(SBMainWorkspace);
+        if (W) {
+            id ws = ((id (*)(Class, SEL))objc_msgSend)(W, @selector(sharedInstance));
+            if (ws && [ws respondsToSelector:@selector(deactivateApplication:)]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(ws, @selector(deactivateApplication:), app);
+                tgk_dbg(@"[TGK][wx] bg: SBMainWorkspace.deactivateApplication ok (process kept)");
+                return;
+            }
+        }
+        tgk_dbg(@"[TGK][wx] bg: NO available background method (iOS16 suspend missing) -> wetype may stay foreground");
     } @catch (NSException *e) {
-        tgk_dbg(@"[TGK][wx] B exception %s (no kill)", [[e description] UTF8String]);
+        tgk_dbg(@"[TGK][wx] bg exception %s (no kill)", [[e description] UTF8String]);
     }
 }
 
@@ -622,7 +671,7 @@ static void tgk_hookTrollOpenOpen(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.23");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.24");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
