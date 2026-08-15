@@ -568,6 +568,7 @@ static id tgk_findAnyTrollOpenCloseTarget(void) {
 // 关键修正（v1.0.30）：关闭方法不在 window/VC 自身，而在它们某 property/ivar 持有的
 // TOJBClass012 实例上；旧逻辑只查自身漏掉。递归深度有限，且不再下钻 UIView 视图树
 // （避免无限遍历子视图），但会下钻 UIViewController/TOJB* 等控制器以查其属性。
+static SEL tgk_bestCloseSel(Class c);   // 前向声明（定义见下方，供深度搜索调用）
 static BOOL tgk_shouldSkipDescend(id v) {
     if (!v) return YES;
     Class c = object_getClass(v);
