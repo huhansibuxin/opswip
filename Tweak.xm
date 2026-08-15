@@ -396,19 +396,38 @@ static void reloadSettings(void) {
 }
 
 // ===================== 微信输入法分屏自动关闭（新功能，独立于手势逻辑） =====================
-// 触发（双保险，不依赖"wetype 主程序必须 activate"这个脆弱前提，v1.0.21 改）：
-//   旧版只钩 SBApplication setActivated:，但 iOS16 上 App 前后台走 SBApplicationProcessState
-//   （_noteProcess:didChangeToState:），setActivated: 基本不被调用 → 触发器一次没命中 → 全模式失效。
-//   且 TrollOpen 的"跳转分屏"很可能是它自己画的 TOJB 浮动窗，wetype 主程序根本不 activate。
-//   → 现改为直接检测分屏浮窗本身：
-//     触发器①（窗口出现，主）：SpringBoard 钩 UIWindow setHidden:，当"新建的、非截图类的 TOJB
-//       浮动窗由隐藏变可见"时（=TrollOpen 把分屏画出来了），记录该具体窗口并调度 3s 关闭。
-//       完全绕过 SBApplication，无论 wetype 主程序是否激活都能命中。常驻控制窗加载时快照排除，
-//       截图浮窗按类名排除，避免误伤。
-//     触发器②（激活，兜底）：setActivated:/_setActivated:/setForeground:/_setForeground: 一起钩，
-//       万一 wetype 真以主程序形式前台了也能接住。
-//   延迟 kWxDelay 秒（让语音初始化完）再关闭分屏，等价“全屏跳转只生效一次”，
-//   避免 TrollOpen 自带“回调关闭”1~2s 太短导致语音未初始化→下次又重跳的死循环。
+// 反编译 TrollOpen 结论（字符串定位，确定性高）：
+//   · "回调关闭" = fullscreenCallbackAutoCloseFloatingEnabled 开关；实现用的是
+//     NSTimer（scheduledTimerWithTimeInterval:）+ 可调间隔 setTimeoutInterval（≈1~2s）。
+//     本质是“计时器到点关闭分屏浮窗”，不是崩溃/安全模式。
+//   · 分屏/全屏键盘的真正实现：pendingFullscreenLaunchBundleID +
+//     SBDeviceApplicationSceneHandle + UIWindowSceneActivationConfiguration +
+//     launchApplicationWithIdentifier:suspended: + FBSOpenApplicationOptionKeyActivateSuspended
+//     → 是把 wetype 主程序以“先 suspended 再 activate”的方式 launch 成**前台全屏场景**。
+//   · 关闭 API 双套：closeWindowWithoutTerminatingProcessImmediately / minimizeCurrentFloatingWindow
+//     （保留进程）vs terminate（杀进程）。我们要的是前者——关分屏且保住 wetype 进程。
+//
+// 为什么 v1.0.21 失效（已实测“不行”）：
+//   TrollOpen 走的是 suspended→activate 路径，iOS16 上这次激活**不**经过
+//   setActivated:/setForeground:/_setForeground:，而是走 SBApplicationProcessState
+//   （setProcessState: / _noteProcess:didChangeToState:）。v1.0.21 只钩了那几个
+//   不动的 setter + 钩 TOJB 浮窗 setHidden:（但分屏是 wetype 真实场景不是 TOJB 浮窗）
+//   → 两个触发器全没命中 → 任何模式都没效果。
+//
+// 本版触发（围绕“wetype 主程序进入前台”重建，双保险）：
+//   触发器②（主，iOS16 正确信号）：SBApplication setProcessState: —— 当 wetype 的
+//     processState 变成前台(foreground)时调度 3s 关闭；离开前台取消。这是 iOS16 上
+//     App 前后台变化的真实入口，suspended→activate 也走这里。
+//   触发器②兜底：保留 setActivated:/_setActivated:/setForeground:/_setForeground:
+//     （某些 iOS 版本仍会调用，钩上不亏，不存在的方法 Logos 静默跳过）。
+//   触发器①（浮窗，secondary）：UIWindow setHidden:/makeKeyAndVisible 检测 TOJB 浮窗出现
+//     （覆盖“TrollOpen 自画浮窗”那一路分屏，若以后走这条也能接住）。常驻控制窗快照排除、
+//     截图浮窗按类名排除，防误伤。
+//   延迟 kWxDelay 秒（默认 3s，留足语音初始化）再关，等价“全屏跳转只生效一次”，
+//   避免 TrollOpen 自带回调关闭 1~2s 太短导致语音没初始化→下次又重跳的死循环。
+//   ★ 用户侧配合：请在 TrollOpen 里把“回调关闭(fullscreenCallbackAutoCloseFloatingEnabled)”
+//     关掉，让 TGK 成为唯一关分屏的人，避免两边抢着关。
+//
 // 关闭方式（设置 wxCloseMode 切换）：
 //   核心前提：微信输入法必须“后台运行”才能保住语音初始化状态，
 //   下次点语音按钮才不会重新跳分屏。因此两种模式都**只划后台、绝不杀进程**。
@@ -515,7 +534,7 @@ static void tgk_wxSuspendApp(void) {
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.21");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.22");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
@@ -590,6 +609,19 @@ static void tgk_wxAppActivation(NSString *bid, BOOL active) {
     }
 }
 
+// 从 SBApplicationProcessState 取 foreground 标志（iOS16 真实入口）。
+// 不同版本可能是 -isForeground 或 -foreground，按 respondsToSelector 兜底。
+static BOOL tgk_wxProcessStateForeground(id state) {
+    if (!state) return NO;
+    SEL fg = @selector(isForeground);
+    if ([state respondsToSelector:fg])
+        return ((BOOL (*)(id,SEL))objc_msgSend)(state, fg);
+    SEL fgc = @selector(foreground);
+    if ([state respondsToSelector:fgc])
+        return ((BOOL (*)(id,SEL))objc_msgSend)(state, fgc);
+    return NO;
+}
+
 /*
  * 触发器①（窗口出现，主）的核心判定，供 setHidden:/makeKeyAndVisible 两条路径共用。
  * 一个"新建的、非截图类的 TOJB 浮动窗"变可见 = TrollOpen 把分屏画出来了：
@@ -635,6 +667,35 @@ static void tgk_wxWindowBecameHidden(UIWindow *w) {
 }
 - (void)_setForeground:(BOOL)arg1 {
     tgk_wxAppActivation([self bundleIdentifier], arg1);
+    %orig;
+}
+// iOS16 真实前台入口：suspended→activate 走这里，setActivated:/setForeground: 不一定被调用。
+// wetype 主程序被 launch 成前台全屏场景时，processState 变 foreground → 调度关闭。
+- (void)setProcessState:(id)arg1 {
+    NSString *bid = [self bundleIdentifier];
+    if (bid && [bid isEqualToString:kWxBundle]) {
+        BOOL fg = tgk_wxProcessStateForeground(arg1);
+        tgk_dbg(@"[TGK][wx] trigger=processState %@ fg=%d", bid, fg);
+        tgk_wxAppActivation(bid, fg);
+    }
+    %orig;
+}
+%end
+
+// 兜底信号：前台 App 切换（高层、跨版本稳定）。wetype 成为最前台 App → 调度关闭；
+// 失去最前台 → 取消。与上面 setProcessState 互补，任一命中即可。方法不存在时 Logos 静默跳过。
+%hook SBMainWorkspace
+- (void)application:(id)arg1 didChangeFrontmostAppFrom:(id)from to:(id)to {
+    NSString *bidTo = [to bundleIdentifier];
+    if (bidTo && [bidTo isEqualToString:kWxBundle]) {
+        tgk_dbg(@"[TGK][wx] trigger=frontmost to=%@ -> schedule", bidTo);
+        tgk_wxAppActivation(bidTo, YES);
+    }
+    NSString *bidFrom = [from bundleIdentifier];
+    if (bidFrom && [bidFrom isEqualToString:kWxBundle]) {
+        tgk_dbg(@"[TGK][wx] trigger=frontmost from=%@ -> cancel", bidFrom);
+        tgk_wxAppActivation(bidFrom, NO);
+    }
     %orig;
 }
 %end
