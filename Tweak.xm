@@ -730,6 +730,45 @@ static void tgk_cacheCloseMgrClasses(void) {
     for (Class c in arr) tgk_dbg(@"[TGK][wx]   close-mgr-candidate: %s", class_getName(c));
 }
 // 从缓存的候选类里取“浮窗管理器”单例：优先持有当前分屏窗口 / 归属 wetype / TrollOpen 系类名，最后退化任意。
+// 枚举某类的【全部类方法】，找“0 参、返回对象/指针、名字像 getter（shared/default/current/
+// manager/controller/float/split/window/troll…）”的类方法，调它取实例，若响应关闭方法则用之。
+// 覆盖任意名字的单例访问器（v1.0.31：不再只认固定名字列表），安全（调用类方法、仅检查返回对象）。
+static id tgk_findManagerViaClassMethods(Class c) {
+    if (!c) return nil;
+    Class mc = objc_getMetaClass(class_getName(c));
+    if (!mc) return nil;
+    NSArray *keys = @[@"shared",@"default",@"current",@"manager",@"controller",
+                      @"instance",@"singleton",@"float",@"split",@"window",@"troll",
+                      @"mgr",@"get",@"trollopen",@"floating"];
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(mc, &n);
+    for (unsigned i = 0; i < n; i++) {
+        Method m = ms[i];
+        if (method_getNumberOfArguments(m) != 2) continue;   // 仅 0 参类方法（self+_cmd）
+        const char *ret = method_getTypeEncoding(m);
+        if (!ret || (ret[0] != '@' && ret[0] != '^')) continue; // 返回对象或指针
+        const char *name = sel_getName(method_getName(m));
+        NSString *ns = [NSString stringWithUTF8String:name];
+        BOOL likeGetter = NO;
+        for (NSString *k in keys)
+            if ([ns rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) { likeGetter = YES; break; }
+        if (!likeGetter) continue;
+        @try {
+            id inst = ((id (*)(Class, SEL))objc_msgSend)(c, method_getName(m));
+            if (inst) {
+                SEL cs = tgk_bestCloseSel(object_getClass(inst));
+                if (cs && [inst respondsToSelector:cs]) {
+                    tgk_dbg(@"[TGK][wx] mgr: class-method %s returned %s (close sel %s)",
+                            name, class_getName(object_getClass(inst)), sel_getName(cs));
+                    free(ms);
+                    return inst;
+                }
+            }
+        } @catch (NSException *e) {}
+    }
+    free(ms);
+    return nil;
+}
 static id tgk_findTrollOpenCloseManager(void) {
     if (!g_closeMgrClasses || g_closeMgrClasses.count == 0) tgk_cacheCloseMgrClasses(); // 惰性兜底：首次/类未就绪时重扫
     if (!g_closeMgrClasses || g_closeMgrClasses.count == 0) return nil;
@@ -749,6 +788,7 @@ static id tgk_findTrollOpenCloseManager(void) {
                 if (inst) break;
             }
         }
+        if (!inst) inst = tgk_findManagerViaClassMethods(c);  // 兜底：枚举全部类方法找单例
         if (!inst) continue;
         SEL cs = tgk_bestCloseSel(object_getClass(inst));
         if (!cs || ![inst respondsToSelector:cs]) continue;
@@ -844,59 +884,91 @@ static void tgk_closeWxViaTrollOpen(void) {
                      (unsigned long)(g_closeMgrClasses ? g_closeMgrClasses.count : 0));
             if (g_closeMgrClasses) for (Class c in g_closeMgrClasses)
                 tgk_dbg(@"[TGK][wx]   diag-mgr: %s", class_getName(c));
-            if (g_wxTargetWindow) {
-                UIWindow *w = g_wxTargetWindow;
-                tgk_dbg(@"[TGK][wx]   diag-win: %s rootVC=%s", class_getName(object_getClass(w)),
+            // 无条件：枚举所有可见 TOJB 浮窗，dump property + ivar（含类型编码）树，
+            // 直接暴露“哪个属性/ivar 持有响应关闭方法的 TOJB 管理器实例”（裸指针 ivar 也能看到类型）。
+            enumerateAllWindows(^(UIWindow *w) {
+                const char *cn = class_getName(object_getClass(w));
+                if (!cn || !tgk_isTrollOpenWindowClass(cn)) return;
+                tgk_dbg(@"[TGK][wx]   diag-win: %s rootVC=%s", cn,
                          w.rootViewController ? class_getName(object_getClass(w.rootViewController)) : "(nil)");
-                // 枚举窗口与 rootVC 的属性：看哪个属性持有响应关闭方法的 TOJB 管理器实例
-                for (UIWindow *ww in @[w, w.rootViewController]) {
-                    if (!ww) continue;
-                    Class wc = object_getClass(ww);
-                    unsigned pc = 0;
-                    objc_property_t *props = class_copyPropertyList(wc, &pc);
-                    for (unsigned i = 0; i < pc; i++) {
-                        const char *pn = property_getName(props[i]);
+                Class wc = object_getClass(w);
+                // property
+                unsigned pc = 0;
+                objc_property_t *props = class_copyPropertyList(wc, &pc);
+                for (unsigned i = 0; i < pc; i++) {
+                    const char *pn = property_getName(props[i]);
+                    @try {
+                        id v = [w valueForKey:[NSString stringWithUTF8String:pn]];
+                        const char *vn = v ? class_getName(object_getClass(v)) : "(nil)";
+                        SEL vcs = v ? tgk_bestCloseSel(object_getClass(v)) : NULL;
+                        tgk_dbg(@"[TGK][wx]   diag-prop(%s): %s -> %s %s", cn, pn, vn, vcs ? "(HAS close sel!)" : "");
+                    } @catch (NSException *e) {}
+                }
+                free(props);
+                // ivar（含类型编码，定位裸指针 ivar）
+                unsigned ic = 0;
+                Ivar *ivs = class_copyIvarList(wc, &ic);
+                for (unsigned i = 0; i < ic; i++) {
+                    Ivar iv = ivs[i];
+                    const char *tn = ivar_getTypeEncoding(iv);
+                    @try {
+                        id v = object_getIvar(w, iv);
+                        const char *vn = v ? class_getName(object_getClass(v)) : "(nil)";
+                        SEL vcs = v ? tgk_bestCloseSel(object_getClass(v)) : NULL;
+                        tgk_dbg(@"[TGK][wx]   diag-ivar(%s): %s (type=%s) -> %s %s",
+                                 cn, ivar_getName(iv), tn ? tn : "?", vn, vcs ? "(HAS close sel!)" : "");
+                    } @catch (NSException *e) {}
+                }
+                free(ivs);
+                // 也查 rootVC 的 property/ivar
+                id rvc = w.rootViewController;
+                if (rvc) {
+                    Class rc = object_getClass(rvc);
+                    unsigned rpc = 0;
+                    objc_property_t *rprops = class_copyPropertyList(rc, &rpc);
+                    for (unsigned i = 0; i < rpc; i++) {
+                        const char *pn = property_getName(rprops[i]);
                         @try {
-                            id v = [ww valueForKey:[NSString stringWithUTF8String:pn]];
+                            id v = [rvc valueForKey:[NSString stringWithUTF8String:pn]];
                             const char *vn = v ? class_getName(object_getClass(v)) : "(nil)";
                             SEL vcs = v ? tgk_bestCloseSel(object_getClass(v)) : NULL;
-                            tgk_dbg(@"[TGK][wx]   diag-prop(%s): %s -> %s %s",
-                                     class_getName(wc), pn, vn, vcs ? "(HAS close sel!)" : "");
+                            tgk_dbg(@"[TGK][wx]   diag-prop(%s): %s -> %s %s", class_getName(rc), pn, vn, vcs ? "(HAS close sel!)" : "");
                         } @catch (NSException *e) {}
                     }
-                    free(props);
-                }
-                UIViewController *vc = w.rootViewController;
-                while (vc) {
-                    tgk_dbg(@"[TGK][wx]   diag-vc: %s presented=%s children=%lu",
-                             class_getName(object_getClass(vc)),
-                             vc.presentedViewController ? class_getName(object_getClass(vc.presentedViewController)) : "(nil)",
-                             (unsigned long)vc.childViewControllers.count);
-                    vc = vc.presentedViewController;
-                }
-                if ([w respondsToSelector:@selector(windowScene)]) {
-                    id ws = ((id (*)(id,SEL))objc_msgSend)(w, @selector(windowScene));
-                    if (ws && [ws respondsToSelector:@selector(delegate)]) {
-                        id d = ((id (*)(id,SEL))objc_msgSend)(ws, @selector(delegate));
-                        tgk_dbg(@"[TGK][wx]   diag-scene-delegate: %s", d ? class_getName(object_getClass(d)) : "(nil)");
+                    free(rprops);
+                    unsigned ric = 0;
+                    Ivar *rivs = class_copyIvarList(rc, &ric);
+                    for (unsigned i = 0; i < ric; i++) {
+                        Ivar iv = rivs[i];
+                        const char *tn = ivar_getTypeEncoding(iv);
+                        @try {
+                            id v = object_getIvar(rvc, iv);
+                            const char *vn = v ? class_getName(object_getClass(v)) : "(nil)";
+                            SEL vcs = v ? tgk_bestCloseSel(object_getClass(v)) : NULL;
+                            tgk_dbg(@"[TGK][wx]   diag-ivar(%s): %s (type=%s) -> %s %s",
+                                     class_getName(rc), ivar_getName(iv), tn ? tn : "?", vn, vcs ? "(HAS close sel!)" : "");
+                        } @catch (NSException *e) {}
                     }
+                    free(rivs);
                 }
-                // 枚举 TOJBClass012 的类方法，找其单例访问器（若深度搜索仍漏）
-                Class tjb = objc_getClass("TOJBClass012");
-                if (tjb) {
-                    Class mc = objc_getMetaClass("TOJBClass012");
-                    unsigned mm = 0;
-                    Method *ms = class_copyMethodList(mc, &mm);
-                    NSMutableString *names = [NSMutableString stringWithString:@""];
-                    for (unsigned i = 0; i < mm; i++) {
-                        [names appendFormat:@" %s", sel_getName(method_getName(ms[i]))];
-                    }
-                    free(ms);
-                    tgk_dbg(@"[TGK][wx]   diag-TOJBClass012 classMethods:%@", names);
-                }
-            } else {
-                tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil (window already gone?)");
+            });
+            // 关键类的全部方法名（类方法 + 实例方法），找单例访问器 / 关闭方法真实签名
+            for (NSString *cls in @[@"TOJBClass012", @"TOJBClass022", @"TOJBClass023"]) {
+                Class c = objc_getClass([cls UTF8String]);
+                if (!c) { tgk_dbg(@"[TGK][wx]   diag: class %@ not found", cls); continue; }
+                Class mc = objc_getMetaClass([cls UTF8String]);
+                unsigned cm = 0; Method *cms = class_copyMethodList(mc, &cm);
+                NSMutableString *cnm = [NSMutableString stringWithString:@""];
+                for (unsigned i = 0; i < cm; i++) [cnm appendFormat:@" +%s", sel_getName(method_getName(cms[i]))];
+                free(cms);
+                tgk_dbg(@"[TGK][wx]   diag-%@ classMethods:%@", cls, cnm);
+                unsigned im = 0; Method *ims = class_copyMethodList(c, &im);
+                NSMutableString *inm = [NSMutableString stringWithString:@""];
+                for (unsigned i = 0; i < im; i++) [inm appendFormat:@" -%s", sel_getName(method_getName(ims[i]))];
+                free(ims);
+                tgk_dbg(@"[TGK][wx]   diag-%@ instMethods:%@", cls, inm);
             }
+            if (!g_wxTargetWindow) tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil at fire time");
         }
         // 双保险：确保 wetype 主程序退后台、进程保留（仅当它当前确为前台时才退，避免重复操作）
         tgk_wxBackgroundWetype();
@@ -1121,12 +1193,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.30");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.31");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.30");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.31");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
