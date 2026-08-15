@@ -385,8 +385,8 @@ static void reloadSettings(void) {
 // 关闭方式（设置 wxCloseMode 切换）：
 //   核心前提：微信输入法必须“后台运行”才能保住语音初始化状态，
 //   下次点语音按钮才不会重新跳分屏。因此两种模式都**只划后台、绝不杀进程**。
-//   A=NO：复用 TrollOpen 自身关闭机制（找到 TOJB 浮窗对象，优先 minimize 保留进程，
-//         其次 close）。分屏收起、进程保留。
+//   A=NO：复用 TrollOpen 浮窗收起（只 minimize 保留进程）+ 直接 suspend 微信输入法主程序。
+//         双保险：最终都落到 suspend 主程序，确保主程序退到后台、进程保留。
 //   B=YES：模拟手动"上滑/按 Home 切后台"——从 SpringBoard 侧对微信输入法 SBApplication
 //         调 suspend。经检索确认：suspend = 把 App 送进后台(Background/Suspended)、
 //         进程与内存状态都保留(再打开仍是原页面)，等价于手动上滑回主屏/按 Home，
@@ -421,9 +421,11 @@ static void tgk_scheduleWxClose(void) {
     });
 }
 
-// A：复用 TrollOpen 关闭机制——找到 TrollOpen 浮窗（类名含 TOJB），调其关闭方法。
-//   前提：微信输入法必须后台运行保留进程，故优先 minimize（最小化=收起分屏、进程保留），
-//   其次 close。找不到浮窗/异常都**只记日志、绝不杀进程**。
+// A：复用 TrollOpen 关闭机制——先收起 TrollOpen 浮窗（类名含 TOJB），再确保微信输入法
+//   主程序退到后台保留进程。核心诉求（老板硬指标）：微信输入法主程序必须"安全活着到后台"，
+//   语音初始化才不丢、下次点语音才不重跳。因此本函数**最终都落到 tgk_wxSuspendApp()**
+//   （=直接 suspend wetype 主程序）。浮窗只做 minimize（明确保留进程=划后台收起分屏），
+//   绝不用可能 terminate 主程序的 close。找不到浮窗也照常 suspend 主程序（双保险）。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
         __block BOOL done = NO;
@@ -431,23 +433,17 @@ static void tgk_closeWxViaTrollOpen(void) {
             if (done) return;
             const char *cn = class_getName(object_getClass(w));
             if (cn && strstr(cn, "TOJB")) {   // TrollOpen 浮窗
-                // 优先最小化（保留进程=划后台，分屏收起），其次关闭
+                // 只用 minimize（保留进程=划后台、分屏收起）；不用 close（可能 terminate 主程序）
                 if ([w respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) {
                     ((void (*)(id, SEL))objc_msgSend)(w, @selector(minimizeCurrentFloatingWindow));
                     done = YES;
                     tgk_dbg(@"[TGK][wx] A minimized TOJB window %s (process kept)", cn);
-                } else if ([w respondsToSelector:@selector(closeCurrentFloatingWindow)]) {
-                    ((void (*)(id, SEL))objc_msgSend)(w, @selector(closeCurrentFloatingWindow));
-                    done = YES;
-                    tgk_dbg(@"[TGK][wx] A closed TOJB window %s", cn);
                 }
             }
         });
-        if (!done) {
-            // 没找到 TOJB 浮窗：说明分屏可能已被 Open 自己收起或尚未成型。
-            // 不杀进程——记日志即可，等待下一次激活重新调度。
-            tgk_dbg(@"[TGK][wx] A: no TOJB window found, skip (no kill)");
-        }
+        // 双保险：无论浮窗是否收起，确保微信输入法主程序退到后台、进程保留（核心诉求）
+        tgk_wxSuspendApp();
+        if (!done) tgk_dbg(@"[TGK][wx] A: no TOJB window, but suspended app anyway");
     } @catch (NSException *e) {
         // 异常也绝不杀：只记录，保住进程。
         tgk_dbg(@"[TGK][wx] A exception %s (no kill)", [[e description] UTF8String]);
@@ -481,7 +477,7 @@ static void tgk_wxSuspendApp(void) {
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.19");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.20");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
