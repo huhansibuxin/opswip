@@ -66,6 +66,7 @@ static int       g_wxGen       = 0;   // 计时代际令牌：每次触发/取�
 static NSHashTable *g_wxPersistentTOJB   = nil;
 static NSHashTable *g_wxVisibleTOJB      = nil;
 static __weak UIWindow *g_wxTargetWindow = nil;
+static __weak UIWindow *g_wxCloseTarget = nil;    // v1.0.35: 关闭时刻确定的 wetype 分屏窗口（wetype-only 关闭）
 // 打开分屏时动态捕获的“关闭控制器”与其关闭方法（v1.0.25 关键修正）
 static __weak id g_wxOpenSelf = nil;     // 打开分屏的控制器实例(self)，弱引用避免强持有 VC
 static SEL  g_wxCloseSel  = NULL;        // 动态扫出的关闭 selector（closeWindow.../minimize.../dismiss...）
@@ -550,17 +551,18 @@ static id tgk_findCloseTargetInChain(id obj) {
 // 全局找 TrollOpen 分屏关闭目标：优先具体记录的窗口，其次所有 TOJB 浮窗，最后兜底扫全部窗口 VC 链
 static id tgk_findAnyTrollOpenCloseTarget(void) {
     __block id found = nil;
-    if (g_wxTargetWindow) found = tgk_findCloseTargetInChain(g_wxTargetWindow);
+    if (g_wxCloseTarget) found = tgk_findCloseTargetInChain(g_wxCloseTarget);
     if (!found) {
         enumerateAllWindows(^(UIWindow *w){
             if (found) return;
-            const char *cn = class_getName(object_getClass(w));
-            if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn))
+            if (tgk_isWetypeSplitWindow(w))   // v1.0.35: 只关 wetype 分屏，绝不波及其它 App
                 found = tgk_findCloseTargetInChain(w);
         });
     }
     if (!found) {
-        enumerateAllWindows(^(UIWindow *w){ if (!found) found = tgk_findCloseTargetInChain(w); });
+        enumerateAllWindows(^(UIWindow *w){
+            if (!found && tgk_isWetypeSplitWindow(w)) found = tgk_findCloseTargetInChain(w);
+        });
     }
     return found;
 }
@@ -713,6 +715,29 @@ static BOOL tgk_windowBundleIsWetype(UIWindow *w) {
     while (vc) { if (tgk_objBundleIsWetype(vc)) return YES; vc = vc.presentedViewController; }
     return NO;
 }
+// v1.0.35：TGK 只应自动关闭【微信输入法(wetype)的分屏浮窗】，绝不动微信/抖音等其它 App 的分屏。
+// 判定：是 TrollOpen 的 TOJB 浮窗 + 归属 wetype 分屏（按 splitBundleID 等属性）。
+// 必须在【关闭时刻】判定——此时分屏已开 ≥kWxDelay 秒，bundle 必已就绪；触发时刻不判定
+// （v1.0.26 教训：触发时 bundle 尚未写入，提前过滤会连 wetype 自己都漏掉），故触发侧照常
+// 记录/调度任意 TOJB 浮窗，真正的"认归属"放在关窗前这一刻。
+static BOOL tgk_isWetypeSplitWindow(UIWindow *w) {
+    if (!w) return NO;
+    const char *cn = class_getName(object_getClass(w));
+    if (!cn || !tgk_isTrollOpenWindowClass(cn)) return NO;       // 必须是 TrollOpen 浮窗
+    if (isRegionScreenshotWindowClass(cn)) return NO;            // 排除区域截图浮窗
+    if ([g_wxPersistentTOJB containsObject:w]) return NO;        // 排除常驻控制窗
+    return tgk_windowBundleIsWetype(w);                          // 归属 wetype 才关
+}
+// 在所有候选里挑一个真正归属 wetype 的分屏窗口（关闭目标）。
+// 优先用触发器记录的具体窗口，其次可见集合，最后全盘枚举——任一处命中 wetype 即采用。
+static UIWindow *tgk_pickWetypeSplitWindow(void) {
+    if (g_wxTargetWindow && tgk_isWetypeSplitWindow(g_wxTargetWindow)) return g_wxTargetWindow;
+    for (UIWindow *w in g_wxVisibleTOJB)
+        if (tgk_isWetypeSplitWindow(w)) return w;
+    __block UIWindow *res = nil;
+    enumerateAllWindows(^(UIWindow *w){ if (!res && tgk_isWetypeSplitWindow(w)) res = w; });
+    return res;
+}
 
 // 按 selector 名正确传参调用关闭方法（SkippingAnimationAndBackgroundUpdate: 需带 BOOL 参数）。
 // 返回 YES=已调用。统一走这里避免参数个数不匹配导致未定义行为。
@@ -824,12 +849,12 @@ static id tgk_findTrollOpenCloseManager(void) {
         SEL cs = tgk_bestCloseSel(object_getClass(inst));
         if (!cs || ![inst respondsToSelector:cs]) continue;
         // 持有当前分屏窗口？
-        if (g_wxTargetWindow && !bestLinked) {
+        if (g_wxCloseTarget && !bestLinked) {
             for (NSString *k in wkeys) {
                 SEL ks = NSSelectorFromString(k);
                 if ([inst respondsToSelector:ks]) {
                     id v = ((id (*)(id,SEL))objc_msgSend)(inst, ks);
-                    if (v == g_wxTargetWindow) { bestLinked = inst; break; }
+                    if (v == g_wxCloseTarget) { bestLinked = inst; break; }
                 }
             }
         }
@@ -882,12 +907,12 @@ static id tgk_findMinimizeTarget(void) {
         if (!inst) inst = tgk_findManagerViaClassMethods(c);
         if (!inst) continue;
         if (![inst respondsToSelector:@selector(minimizeCurrentFloatingWindow)]) continue;
-        if (g_wxTargetWindow && !bestLinked) {
+        if (g_wxCloseTarget && !bestLinked) {
             for (NSString *k in wkeys) {
                 SEL ks = NSSelectorFromString(k);
                 if ([inst respondsToSelector:ks]) {
                     id v = ((id (*)(id,SEL))objc_msgSend)(inst, ks);
-                    if (v == g_wxTargetWindow) { bestLinked = inst; break; }
+                    if (v == g_wxCloseTarget) { bestLinked = inst; break; }
                 }
             }
         }
@@ -901,6 +926,8 @@ static id tgk_findMinimizeTarget(void) {
 }
 // A：调用 TrollOpen 自己的收起方法关掉分屏浮窗（它会把 wetype 干净退后台、进程保留，
 //   与全屏 callback 关闭是同一套能用的逻辑）。找不到关闭目标则记详细诊断，绝不杀进程。
+// v1.0.35：本函数【只关 wetype 的分屏浮窗】。进入即先用 tgk_pickWetypeSplitWindow 认归属，
+// 非 wetype（微信/抖音等其它 App 分屏）一律 SKIP，绝不波及。保活优先逻辑不变。
 // 三级查找：① 打开时捕获的管理器实例 → ② 全类扫描的浮窗管理器单例 → ③ 窗口→VC 链。
 static void tgk_closeWxViaTrollOpen(void) {
     @try {
@@ -921,12 +948,29 @@ static void tgk_closeWxViaTrollOpen(void) {
                     class_respondsToSelector(cv, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0,
                     class_respondsToSelector(cv, @selector(closeCurrentFloatingWindow)) ? 1 : 0);
         }
-        if (g_wxTargetWindow) {
-            Class cw = object_getClass(g_wxTargetWindow);
+        if (tgkWxWin) {
+            Class cw = object_getClass(tgkWxWin);
             tgk_dbg(@"[TGK][wx] tel targetWindow=%s minimize=%d closeImm=%d",
                     class_getName(cw),
                     class_respondsToSelector(cw, @selector(minimizeCurrentFloatingWindow)) ? 1 : 0,
                     class_respondsToSelector(cw, @selector(closeWindowWithoutTerminatingProcessImmediately)) ? 1 : 0);
+        }
+        // v1.0.35：wetype-only 关闭闸门——只在关闭时刻确认目标归属 wetype，绝不波及其它 App 的分屏。
+        // 触发侧照常记录/调度任意 TOJB 浮窗（v1.0.26：触发时 bundle 未就绪不能提前过滤），
+        // 这里才是真正"认归属"的地方：分屏已开 ≥kWxDelay，bundle 必已写入，判定可靠。
+        UIWindow *tgkWxWin = tgk_pickWetypeSplitWindow();
+        g_wxCloseTarget = tgkWxWin;
+        // 诊断：打印所有可见 TOJB 浮窗及其 wetype 归属，便于确认过滤正确（其它 App 分屏应 wetype=0）
+        for (UIWindow *w in g_wxVisibleTOJB) {
+            tgk_dbg(@"[TGK][wx] fire: visible TOJB %s wetype=%d",
+                    class_getName(object_getClass(w)), tgk_isWetypeSplitWindow(w) ? 1 : 0);
+        }
+        // 只在"既无 wetype 窗口、又无 wetype 打开钩捕获的管理器"时才跳过——
+        // g_wxOpenSelf 由打开钩(仅 wetype 触发)设置，是可靠的 wetype 信号，即使窗口 bundle 检测失效也要放行，
+        // 避免回退 wetype 关闭；而只出现其它 App 分屏时二者皆空，必跳过，绝不波及。
+        if (!tgkWxWin && !g_wxOpenSelf) {
+            tgk_dbg(@"[TGK][wx] A: no wetype target (window nor captured manager) -> SKIP (leave other apps' splits alone)");
+            return;
         }
         // 0. 保活优先（v1.0.34）：找响应 minimizeCurrentFloatingWindow 的浮窗管理器单例，
         //    收起迷你场景→保 wetype 进程+CPU（等同 TrollOpen 自动消失的保活）。minimize 不在
@@ -946,8 +990,9 @@ static void tgk_closeWxViaTrollOpen(void) {
                     class_getName(object_getClass(g_wxOpenSelf)), sel_getName(g_wxCloseSel));
             closed = YES;
         }
-        // ①b 优先：打开时捕获的 TOJBClass012 浮窗内容视图（子视图扫描命中），直接关
-        if (!closed && g_wxCloseView) {
+        // ①b 优先：打开时捕获的 TOJBClass012 浮窗内容视图（子视图扫描命中），直接关。
+        // 仅当捕获它的窗口正是本次要关的 wetype 窗口时才用——否则那是其它 App 的浮窗内容视图，绝不动。
+        if (!closed && g_wxCloseView && g_wxTargetWindow == tgkWxWin) {
             SEL cs = tgk_bestCloseSel(object_getClass(g_wxCloseView));
             if (cs && [g_wxCloseView respondsToSelector:cs] && tgk_tryCloseSel(g_wxCloseView, cs)) {
                 tgk_dbg(@"[TGK][wx] A closed %s via captured-subview sel %s (process kept)",
@@ -959,16 +1004,15 @@ static void tgk_closeWxViaTrollOpen(void) {
         //    TOJBClass012 实例”（关闭方法不在 window/VC 自身，而在它们属性指向的管理器实例上）。
         if (!closed) {
             __block id deep = nil;
-            if (g_wxTargetWindow) {
-                deep = tgk_findCloseTargetDeep(g_wxTargetWindow, 0);
-                if (!deep && g_wxTargetWindow.rootViewController)
-                    deep = tgk_findCloseTargetDeep(g_wxTargetWindow.rootViewController, 0);
+            if (tgkWxWin) {
+                deep = tgk_findCloseTargetDeep(tgkWxWin, 0);
+                if (!deep && tgkWxWin.rootViewController)
+                    deep = tgk_findCloseTargetDeep(tgkWxWin.rootViewController, 0);
             }
-            if (!deep) { // 退化：所有 TOJB 浮窗
+            if (!deep) { // 退化：所有 wetype 归属的 TOJB 浮窗（绝不波及其它 App 分屏）
                 enumerateAllWindows(^(UIWindow *w){
                     if (deep) return;
-                    const char *cn = class_getName(object_getClass(w));
-                    if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn)) {
+                    if (tgk_isWetypeSplitWindow(w)) {
                         deep = tgk_findCloseTargetDeep(w, 0);
                     }
                 });
@@ -985,13 +1029,11 @@ static void tgk_closeWxViaTrollOpen(void) {
         // ②b 子视图扫描：TOJBClass012 是分屏窗口的子视图，旧逻辑漏。优先目标窗口，其次所有非持久 TOJB 浮窗
         if (!closed) {
             __block id closeView = nil;
-            if (g_wxTargetWindow) closeView = tgk_findCloseViewInSubviews(g_wxTargetWindow, 0);
-            if (!closeView) {
+            if (tgkWxWin) closeView = tgk_findCloseViewInSubviews(tgkWxWin, 0);
+            if (!closeView) { // 仅扫 wetype 归属的 TOJB 浮窗，其它 App 分屏一律不动
                 enumerateAllWindows(^(UIWindow *w){
                     if (closeView) return;
-                    const char *cn = class_getName(object_getClass(w));
-                    if (cn && tgk_isTrollOpenWindowClass(cn) && !isRegionScreenshotWindowClass(cn)
-                        && ![g_wxPersistentTOJB containsObject:w])
+                    if (tgk_isWetypeSplitWindow(w))
                         closeView = tgk_findCloseViewInSubviews(w, 0);
                 });
             }
@@ -1120,7 +1162,7 @@ static void tgk_closeWxViaTrollOpen(void) {
                 free(ims);
                 tgk_dbg(@"[TGK][wx]   diag-%@ instMethods:%@", cls, inm);
             }
-            if (!g_wxTargetWindow) tgk_dbg(@"[TGK][wx]   diag: g_wxTargetWindow is nil at fire time");
+            if (!g_wxCloseTarget) tgk_dbg(@"[TGK][wx]   diag: g_wxCloseTarget is nil at fire time");
         }
         // 注意：这里【不再】把 wetype 退后台！退后台会让 iOS 挂起 wetype→CPU 停→下次语音冷启动重弹分屏。
         // 保活目标 = 让 wetype 的迷你场景保持活跃（CPU 持续），正是 TrollOpen 自动消失的行为。
@@ -1345,12 +1387,12 @@ static void tgk_maybeTruncateLog(const char *ver) {
 }
 
 %ctor {
-    tgk_maybeTruncateLog("v1.0.34");   // 先清上一版日志（若版本变更）
+    tgk_maybeTruncateLog("v1.0.35");   // 先清上一版日志（若版本变更）
     g_managedGestures = [NSHashTable weakObjectsHashTable];
     // 分屏触发器跟踪表（窗口触发器②用）：先建空表，避免钩子里访问 nil
     g_wxPersistentTOJB = [NSHashTable weakObjectsHashTable];
     g_wxVisibleTOJB    = [NSHashTable weakObjectsHashTable];
-    tgk_dbg(@"[TGK] ctor loaded v1.0.34");
+    tgk_dbg(@"[TGK] ctor loaded v1.0.35");
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次；同时在此快照"加载时已可见的
     // TOJB 窗口"（常驻控制窗）并开启窗口触发器，避免把常驻控制窗当成新建分屏误关。
