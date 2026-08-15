@@ -621,10 +621,22 @@ static void tgk_wxWindowBecameHidden(UIWindow *w) {
 }
 
 %hook SBApplication
-- (void)setActivated:(BOOL)arg1  { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
-- (void)_setActivated:(BOOL)arg1 { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
-- (void)setForeground:(BOOL)arg1 { tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
-- (void)_setForeground:(BOOL)arg1{ tgk_wxAppActivation([self bundleIdentifier], arg1); %orig; }
+- (void)setActivated:(BOOL)arg1 {
+    tgk_wxAppActivation([self bundleIdentifier], arg1);
+    %orig;
+}
+- (void)_setActivated:(BOOL)arg1 {
+    tgk_wxAppActivation([self bundleIdentifier], arg1);
+    %orig;
+}
+- (void)setForeground:(BOOL)arg1 {
+    tgk_wxAppActivation([self bundleIdentifier], arg1);
+    %orig;
+}
+- (void)_setForeground:(BOOL)arg1 {
+    tgk_wxAppActivation([self bundleIdentifier], arg1);
+    %orig;
+}
 %end
 
 /*
