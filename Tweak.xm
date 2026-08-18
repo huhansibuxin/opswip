@@ -189,78 +189,39 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.43 loaded (longshot red-dot armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.44 loaded (longshot red-dot armed)");
 
-    // v1.0.43 诊断：全类扫描定位 SnapVision 真实 hook 目标
-    // 防崩铁律：后台队列(不卡主线程) + 全程 @try + 只用只读 runtime API
-    // (class_getInstanceMethod 查方法表不发消息；class_copyMethodList 的 SEL 是
-    //  runtime 注册的合法 SEL，sel_getName 安全，绝不反引用野指针)
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @try {
-            SEL selOpen = NSSelectorFromString(@"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:");
-            SEL selCap  = NSSelectorFromString(@"captureScreenshot");
-            SEL selDid  = NSSelectorFromString(@"applicationDidFinishLaunching:");
-            int n = objc_getClassList(NULL, 0);
-            Class *classes = (Class *)malloc(sizeof(Class) * n);
-            objc_getClassList(classes, n);
-            tgk_dbg(@"[TGK][scan] begin full scan (%d classes)", n);
-            // pass1: 全类找响应 openURL/capture 的类（hook 目标候选）
-            for (int i = 0; i < n; i++) {
-                Class c = classes[i];
-                if (!c) continue;
-                BOOL hasOpen = class_getInstanceMethod(c, selOpen) != NULL;
-                BOOL hasCap  = class_getInstanceMethod(c, selCap)  != NULL;
-                if (hasOpen || hasCap) {
-                    tgk_dbg(@"[TGK][scan] RESP cls=%s openURL=%d capture=%d didFinish=%d",
-                            class_getName(c), hasOpen, hasCap,
-                            class_getInstanceMethod(c, selDid) != NULL);
+    // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
+    // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
+    // 本身不响应 applicationOpenURL，v1.0.42 钩它必然死钩）。
+    // 防崩：只读 runtime API + @try；绝不用 sel_getName dump 方法名（v1.0.43 探针
+    // 因对 Swift 类方法表 SEL 反引用野指针而安全模式，已禁用）。
+    // 延迟重试：SnapVision dylib 可能晚于 TGK 加载，1s/3s/6s 各试一次。
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        void (^tryHook)(void) = ^{
+            @try {
+                Class cls = objc_getClass("SnapVision.SpringBoardHook");
+                if (!cls) { tgk_dbg(@"[TGK][long] SpringBoardHook not loaded yet"); return; }
+                SEL sel = NSSelectorFromString(@"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:");
+                if (!sel || !class_getInstanceMethod(cls, sel)) {
+                    tgk_dbg(@"[TGK][long] SpringBoardHook has no applicationOpenURL");
+                    return;
                 }
+                if (g_openURL_orig) { tgk_dbg(@"[TGK][long] already hooked"); return; }
+                MSHookMessageEx(cls, sel, (IMP)tgk_hookedOpenURL, (void **)&g_openURL_orig);
+                tgk_dbg(@"[TGK][long] HOOKED SnapVision.SpringBoardHook applicationOpenURL");
+            } @catch (NSException *e) {
+                tgk_dbg(@"[TGK][long] hook exception: %@", e.name);
             }
-            // pass2: SB 核心类 + SnapVision 类，dump 相关方法名
-            for (int i = 0; i < n; i++) {
-                Class c = classes[i];
-                if (!c) continue;
-                const char *cn = class_getName(c);
-                if (!cn) continue;
-                BOOL isSB   = strstr(cn, "SBMainWorkspace") || strstr(cn, "SBWorkspace") ||
-                              strstr(cn, "SpringBoard") || strstr(cn, "SBApplication") ||
-                              strstr(cn, "ScreenshotProvider") || strstr(cn, "Screenshotter") ||
-                              strstr(cn, "SBRecordingIndicator");
-                BOOL isSnap = strstr(cn, "SnapVision") || strstr(cn, "Screenshot") ||
-                              strstr(cn, "LongCapture") || strstr(cn, "LongScreenshot") ||
-                              strstr(cn, "ScreenshotCanvas") || strstr(cn, "ScreenshotController");
-                if (!isSB && !isSnap) continue;
-                tgk_dbg(@"[TGK][scan] CLS %s", cn);
-                if (isSnap) {
-                    @try {
-                        unsigned mc = 0;
-                        Method *ms = class_copyMethodList(c, &mc);
-                        for (unsigned m = 0; m < mc; m++) {
-                            SEL s = method_getName(ms[m]);
-                            const char *mn = s ? sel_getName(s) : "";
-                            if (mn && (strstr(mn, "URL") || strstr(mn, "url") ||
-                                       strstr(mn, "capture") || strstr(mn, "screenshot") ||
-                                       strstr(mn, "Screenshot") || strstr(mn, "session") ||
-                                       strstr(mn, "Session") || strstr(mn, "long") ||
-                                       strstr(mn, "Long") || strstr(mn, "start") ||
-                                       strstr(mn, "Start") || strstr(mn, "stop") ||
-                                       strstr(mn, "Stop") || strstr(mn, "toggle") ||
-                                       strstr(mn, "begin") || strstr(mn, "finish") ||
-                                       strstr(mn, "present") || strstr(mn, "open"))) {
-                                tgk_dbg(@"[TGK][scan]   %s -[%s %s]", cn, cn, mn);
-                            }
-                        }
-                        if (ms) free(ms);
-                    } @catch (NSException *e) {
-                        tgk_dbg(@"[TGK][scan]   (methodlist exception %@)", e.name);
-                    }
-                }
-            }
-            free(classes);
-            tgk_dbg(@"[TGK][scan] end scan");
-        } @catch (NSException *e) {
-            tgk_dbg(@"[TGK][scan] scan exception: %@", e.name);
-        }
+        };
+        tryHook();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tryHook(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tryHook(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tryHook(); });
     });
 }
 
@@ -277,25 +238,23 @@ static void reloadSettings(void) {
 %end
 
 // ====================================================================
-// v1.0.42 长截图红点提示（SnapVision 长截图插件配套）
+// v1.0.44 长截图红点提示（SnapVision 长截图插件配套）
 // ====================================================================
 // 需求：点 `prefs:root=long-screenshot` 开始长截图时，灵动岛内偏右挂一个
 // 小红点（仿相机绿点位置，老板指定样式），再点一次（停止长截图）红点消失。
 //
-// 实现要点（全部 Ghidra 反编译 SnapVision arm64e 坐实，不再猜）：
-//  - SnapVision（Swift，_TtC10SnapVision15SpringBoardHook）hook 的是
-//    **SBMainWorkspace** 的
+// 实现要点（v1.0.43 运行时探针坐实，Ghidra 对 Swift 二进制的交叉引用不可信）：
+//  - SnapVision（Swift）注册 `SnapVision.SpringBoardHook` 实例为 SBMainWorkspace
+//    delegate；prefs URL 由 SB 调 delegate 的
 //    `applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:`
-//    （Ghidra 交叉引用：SBMainWorkspace@0x42f48、完整 selector@FUN_000316e0），
-//    在 applicationDidFinishLaunching: 时注册；长截图用 _SBDefaultScreenshotProvider.captureScreenshot。
-//  - prefs:root=long-screenshot 由 SpringBoard 的 workspace 层分发（0x20d1c 有字符串
-//    比较分支），**不经过 UIApplication/LSApplicationWorkspace 的 openURL**——这就是
-//    v1.0.40/41 四个 openURL 钩子全部扑空的原因。
-//  - TGK 与 SnapVision hook 同一个类同一个方法 → URL 到达 100% 同步；过滤
-//    含 "long-screenshot" 的 URL，每次命中翻转开关。
+//    送达。探针实测：SnapVision.SpringBoardHook openURL=1（响应此 selector），
+//    SBMainWorkspace openURL=0（不响应）→ 钩 SBMainWorkspace 是死钩。
+//  - TGK 运行时 MSHookMessageEx hook SnapVision.SpringBoardHook 的该方法
+//    （延迟 1s/3s/6s 重试保证 SnapVision 已加载），过滤 long-screenshot → toggle 红点。
 //  - 红点：自定义 UIWindow（8pt 系统红圆角，windowLevel=UIWindowLevelStatusBar+1，
-//    位置 screenW/2+18, statusBarH/2-4，仿相机绿点）。老板明确"截图截进去也没问题"，
-//    故用自定义 UIWindow 即可（比 SBRecordingIndicatorManager 的大红胶囊好看得多）。
+//    位置 screenW/2+18, statusBarH/2-4，仿相机绿点）。老板明确"截图截进去也没问题"。
+//  - ⚠️ 防崩教训：绝不用 sel_getName 反引用 Swift 类方法表的 SEL（v1.0.43 探针
+//    因此安全模式）——只读 runtime API + @try，不发消息、不反引用 SEL。
 
 static BOOL g_longshot_active = NO;   // 当前"长截图进行中"（红点亮）
 
@@ -371,24 +330,22 @@ static void tgk_onLongshotURL(NSURL *url) {
     tgk_setLongshotIndicator(g_longshot_active);
 }
 
-// v1.0.42 精确触发点（Ghidra 反编译 SnapVision 坐实）：
-// SnapVision hook 的是 SBMainWorkspace 的
-//   applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:
-// （URL 由 SpringBoard 的 workspace 层分发，不经过 UIApplication/LSApplicationWorkspace 的 openURL，
-//  这就是 v1.0.40/41 四个 openURL 钩子全部扑空的原因）。
-// TGK 与 SnapVision hook 同一个类同一个方法 → URL 到达 100% 同步。
-%hook SBMainWorkspace
-- (void)applicationOpenURL:(NSURL *)url
-           withApplication:(id)application
-                 animating:(BOOL)animating
-        activationSettings:(id)settings
-                    origin:(id)origin
-         notifyLSOnFailure:(BOOL)notify
-              withResult:(id)result {
-    if (tgk_isLongshotURL(url)) {
-        tgk_dbg(@"[TGK][long] hook=SBMainWorkspace-openURL");
-        tgk_onLongshotURL(url);
-    }
-    %orig;
+// v1.0.44 真实触发点（v1.0.43 探针运行时坐实，不再依赖 Ghidra 的垃圾引用）：
+// SnapVision 注册 `SnapVision.SpringBoardHook` 实例为 SBMainWorkspace delegate，
+// URL 由 SB 调 delegate 的 applicationOpenURL:...withResult: 送达。
+// TGK 运行时 MSHookMessageEx hook 这个类的方法（SnapVision 处理前后都会经过我们），
+// 过滤 long-screenshot → toggle 红点。SBMainWorkspace 本身不响应此 selector（死钩，已删）。
+static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id) = NULL;
+
+static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
+                              BOOL animating, id settings, id origin,
+                              BOOL notify, id result) {
+    @try {
+        if (tgk_isLongshotURL(url)) {
+            tgk_dbg(@"[TGK][long] hook=SpringBoardHook-openURL");
+            tgk_onLongshotURL(url);
+        }
+    } @catch (NSException *e) {}
+    if (g_openURL_orig)
+        g_openURL_orig(self, _cmd, url, application, animating, settings, origin, notify, result);
 }
-%end
