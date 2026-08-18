@@ -280,12 +280,9 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            // v1.0.61 位置：老板实测 v1.0.60 (x=285) "在灵动岛和信号中间但太靠左"，
-            // 要求"往右移几 PT 靠近信号(4个竖条)但别挨着"。
-            //   v1.0.60 红点实测 = x=282.7pt
-            //   信号格左边缘 ≈ x=309pt
-            //   目标：红点 8pt 右边缘距信号格左 ~8pt → centerX = 297（右移 12pt）
-            CGFloat centerX = 297.0;
+            // v1.0.62 位置：老板实测 v1.0.61 (x=297) "右移 12pt 稍微多了一点"，
+            // 改右移 9pt → 往左回 3pt → centerX = 294。y=29.4 不变。
+            CGFloat centerX = 294.0;
             CGFloat centerY = 29.4;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
             // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
