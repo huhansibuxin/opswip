@@ -1,6 +1,7 @@
 #import <UIKit/UIKit.h>
 #include <substrate.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
 
 /*
@@ -186,6 +187,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
+    tgk_dbg(@"[TGK][long] ctor v1.0.40 loaded (longshot red-dot armed)");
 }
 
 %hook UIView
@@ -197,5 +199,92 @@ static void reloadSettings(void) {
     }
     if (blocked) return; // 直接拦掉这个手势（覆盖浮窗重建场景）
     %orig;
+}
+%end
+
+// ====================================================================
+// v1.0.40 长截图红点提示（SnapVision 长截图插件配套）
+// ====================================================================
+// 需求：点 `prefs:root=long-screenshot` 开始长截图时，状态栏/灵动岛旁挂一个
+// 红色"录屏"指示点（持续显示、且长截图截不到它）；再点一次（停止长截图）红点消失。
+//
+// 实现要点（全部设备实测/字符串坐实）：
+//  - 触发：SnapVision 注入 SpringBoard（Filter=com.apple.springboard），在 SB 进程
+//    的 URL 打开链上处理该 URL（其二进制引用 UIApplication / SBMainWorkspace /
+//    LSApplicationWorkspace 的 openURL 链）。TGK 在 SB 进程 hook 同一层
+//    （UIApplication openURL:options:completionHandler: + LSApplicationWorkspace
+//    openURL:withOptions:error:），过滤含 "long-screenshot" 的 URL，每次命中翻转开关。
+//  - 红点：SBRecordingIndicatorManager（录屏红点管理器，iOS16.6 上 Lynx/MooreBarX15
+//    已装插件实际调用过 setIndicatorVisible:，可用性坐实）。它是系统隐私指示器层，
+//    SnapVision 用 UIGraphicsImageRenderer 截全屏也截不到它（和相机绿点同理）。
+//  - 防御：单例/方法全部 respondsToSelector 保护，绝不崩。
+
+static BOOL g_longshot_active = NO;   // 当前"长截图进行中"（红点亮）
+
+// 极简调试日志：仅当 /var/mobile/Library/tgk_debug_on 存在时写
+static void tgk_dbg(NSString *fmt, ...) {
+    if (![[NSFileManager defaultManager] fileExistsAtPath:@"/var/mobile/Library/tgk_debug_on"]) return;
+    va_list args; va_start(args, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:args];
+    va_end(args);
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date], msg];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:@"/var/mobile/Library/tgk_debug.log"];
+    if (fh) {
+        [fh seekToEndOfFile];
+        [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } else {
+        [line writeToFile:@"/var/mobile/Library/tgk_debug.log" atomically:YES
+                 encoding:NSUTF8StringEncoding error:nil];
+    }
+}
+
+// 显示/隐藏"录屏红点"（系统隐私指示器层，长截图截不到）
+static void tgk_setLongshotIndicator(BOOL on) {
+    Class cls = objc_getClass("SBRecordingIndicatorManager");
+    if (!cls) { tgk_dbg(@"[TGK][long] SBRecordingIndicatorManager NOT found"); return; }
+    id mgr = nil;
+    if ([cls respondsToSelector:@selector(sharedInstance)]) {
+        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance));
+    } else if ([cls respondsToSelector:@selector(sharedManager)]) {
+        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedManager));
+    }
+    if (!mgr) { tgk_dbg(@"[TGK][long] no singleton on SBRecordingIndicatorManager"); return; }
+    if ([mgr respondsToSelector:@selector(setIndicatorVisible:)]) {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(mgr, @selector(setIndicatorVisible:), on);
+        tgk_dbg(@"[TGK][long] setIndicatorVisible:%d OK (mgr=%s)", on,
+                class_getName(object_getClass(mgr)));
+    } else {
+        tgk_dbg(@"[TGK][long] mgr NOT respond setIndicatorVisible:");
+    }
+}
+
+static BOOL tgk_isLongshotURL(NSURL *url) {
+    if (!url) return NO;
+    NSString *s = url.absoluteString;
+    if (!s) return NO;
+    return [s rangeOfString:@"long-screenshot"].location != NSNotFound;
+}
+
+static void tgk_onLongshotURL(NSURL *url) {
+    g_longshot_active = !g_longshot_active;
+    tgk_dbg(@"[TGK][long] URL=%s -> active=%d",
+            url.absoluteString.UTF8String, g_longshot_active);
+    tgk_setLongshotIndicator(g_longshot_active);
+}
+
+%hook UIApplication
+- (void)openURL:(NSURL *)url
+        options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
+completionHandler:(void (^)(BOOL success))completion {
+    if (tgk_isLongshotURL(url)) tgk_onLongshotURL(url);
+    %orig;
+}
+%end
+
+%hook LSApplicationWorkspace
+- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
+    if (tgk_isLongshotURL(url)) tgk_onLongshotURL(url);
+    return %orig;
 }
 %end
