@@ -4,6 +4,8 @@
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
 
+static void tgk_dbg(NSString *fmt, ...);   // v1.0.40 长截图调试日志（定义在文件末尾）
+
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
  *
