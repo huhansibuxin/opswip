@@ -200,7 +200,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.52 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.53 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -337,12 +337,10 @@ static void tgk_setLongshotIndicator(BOOL on) {
         CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
         CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
         if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
-        // v1.0.52 位置：老板画红圈指定——**灵动岛右侧与信号栏之间的空隙**
-        // （图 3 红圈中心 ≈ x=280, y=15，屏幕宽 430pt 的 63% 处）。
-        // 该区域在状态栏内但**不在灵动岛挖孔里**，有 OLED 像素，红点一定可见。
-        // 老板拍板："放在状态栏手机信号那个位置前面一点点，绝对不要放在挖孔"。
+        // v1.0.53 位置：x=285 不变（老板画圈位置：灵动岛右侧信号栏前空隙），
+        // y 从 15 下移到 27（safeTop/2，电池图标中线对齐；v1.0.52 y=15 太靠上）。
         CGFloat x = 285.0;
-        CGFloat y = 15.0;
+        CGFloat y = safeTop/2.0;                                           // ≈27 与电池图标中线对齐
         g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
         // v1.0.51 windowLevel 抬到 StatusBar+5（保险：灵动岛容器在 SB 里层级很高，
         // +3 仍可能被盖；系统橙色指示点本身在灵动岛窗口上，我们的点要覆盖上去）
@@ -529,7 +527,10 @@ static void tgk_dotOffAfterDelay(void) {
 
 static void tgk_resetDotTimer(void) {
     [g_dotTimer invalidate];
-    g_dotTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:NO block:^(NSTimer *timer) {
+    // v1.0.53：定时器从 5s 缩短到 2s（老板要求停止长截图后红点更快消失：
+    // "别让它显示那么久才停"）。长截图进行中 capture 频率几百 ms 一次，
+    // 2s 足够覆盖正常滚动停顿；停止后 2s 内必灭。
+    g_dotTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:NO block:^(NSTimer *timer) {
         tgk_dotOffAfterDelay();
     }];
     [[NSRunLoop mainRunLoop] addTimer:g_dotTimer forMode:NSRunLoopCommonModes];

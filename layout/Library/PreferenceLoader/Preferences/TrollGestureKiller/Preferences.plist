@@ -49,6 +49,28 @@
 			<key>PostNotification</key>
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Snap Vision 长截图指示器</string>
+			<key>footerText</key>
+			<string>长截图插件（Snap Vision）进行长截图时，在状态栏信号栏前显示红色指示点（仿系统指示点位置），长截图停止后约 2 秒自动消失。默认开启；关闭后不显示指示点。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Snap Vision 指示器</string>
+			<key>key</key>
+			<string>snapVisionIndicator</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
 	</array>
 	<key>title</key>
 	<string>TrollGestureKiller</string>
