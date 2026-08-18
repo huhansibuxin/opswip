@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>entry</key>
+	<dict>
+		<key>cell</key>
+		<string>PSLinkCell</string>
+		<key>icon</key>
+		<string>icon.png</string>
+		<key>label</key>
+		<string>Snap 指示器</string>
+	</dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Snap 指示器</string>
+			<key>footerText</key>
+			<string>Snap Vision 长截图进行时，在状态栏显示红色指示点（仿系统指示点位置），长截图停止后约 2 秒自动消失。坐标可自行调整（X 向右为增、Y 向下为增）。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Snap 指示器</string>
+			<key>key</key>
+			<string>snapVisionIndicator</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.boss.snapvision</string>
+			<key>PostNotification</key>
+			<string>com.boss.snapvision-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>红点 X 坐标</string>
+			<key>key</key>
+			<string>snapVisionDotX</string>
+			<key>placeholder</key>
+			<string>294</string>
+			<key>default</key>
+			<string>294</string>
+			<key>defaults</key>
+			<string>com.boss.snapvision</string>
+			<key>PostNotification</key>
+			<string>com.boss.snapvision-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>红点 Y 坐标</string>
+			<key>key</key>
+			<string>snapVisionDotY</string>
+			<key>placeholder</key>
+			<string>29.4</string>
+			<key>default</key>
+			<string>29.4</string>
+			<key>defaults</key>
+			<string>com.boss.snapvision</string>
+			<key>PostNotification</key>
+			<string>com.boss.snapvision-updated</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>Snap 指示器</string>
+</dict>
+</plist>

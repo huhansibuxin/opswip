@@ -1,8 +1,8 @@
-Package: com.boss.trollgesturekiller
-Name: TrollGestureKiller
+Package: com.boss.snapvision
+Name: SnapVision
 Version: 1.0.64
 Architecture: iphoneos-arm64
-Description: 禁用 TrollOpenJB 手势+长截图红点(坐标输入框加灰色placeholder,清空回退默认)
+Description: Snap Vision 长截图红色指示器(状态栏红点,坐标可调)
 Maintainer: boss
 Author: 小弟
 Section: Tweaks
