@@ -198,7 +198,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.50 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.51 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -335,22 +335,28 @@ static void tgk_setLongshotIndicator(BOOL on) {
         CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
         CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
         if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
-        // v1.0.50 位置：状态栏最左边（信号栏左侧边缘），**避开灵动岛物理挖孔黑区**。
-        // v1.0.49 attach 探针铁证：x=screenW/2+18(=233) 落在灵动岛挖孔上，
-        // attached=1 窗口正常但挖孔区无 OLED 像素 → 永远黑色看不见（从 v1.0.41 起
-        // 一直如此）。相机绿点之所以可见是它在挖孔右侧有像素区。老板拍板：
-        // "放在边框外边，信号栏左边一点点"。
-        CGFloat x = 12.0;
-        CGFloat y = safeTop/2.0 - 4.0;                                      // ~23 状态栏中部
+        // v1.0.51 位置：灵动岛**中央像素桥**（iPhone 15 Pro Max = x≈220, y≈15）
+        // —— 完全仿图 2 那个橙色录音指示点。灵动岛是物理挖孔：左挖孔（TrueDepth 摄像
+        // 头）和右挖孔（面容模组）之间有一条窄窄的像素桥（OLED 像素区），系统相机
+        // 绿点/录音黄点/录屏红点全显示在这条像素桥上。**v1.0.41~v1.0.50 的红点都画在
+        // 挖孔上 = 永远黑**，从 v1.0.50 移到最左边后（避开挖孔但偏离了系统指示点位置），
+        // 老板实测确认有效像素区就在像素桥 → 必须精确打在这条桥上。
+        // 坐标：screenW/2+5（屏幕中心偏右 5pt = 像素桥中心 ≈ 220pt），
+        //       y=15（灵动岛顶部，仿橙色指示点 y 位置）。
+        CGFloat x = screenW/2.0 + 5.0;
+        CGFloat y = 15.0;
         g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
-        // v1.0.49：windowLevel 抬到状态栏 +3（v1.0.48 的 +1 可能被 SB 状态栏/灵动岛
-        // 容器盖住；SB 进程窗口层级特殊，留足余量）
-        g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 3.0;
+        // v1.0.51 windowLevel 抬到 StatusBar+5（保险：灵动岛容器在 SB 里层级很高，
+        // +3 仍可能被盖；系统橙色指示点本身在灵动岛窗口上，我们的点要覆盖上去）
+        g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 5.0;
         g_longshotDotWin.backgroundColor = UIColor.clearColor;
         g_longshotDotWin.userInteractionEnabled = NO;
         g_longshotDotWin.frame = UIScreen.mainScreen.bounds;   // v1.0.49 显式全屏 frame
         g_longshotDotView = [[UIView alloc] initWithFrame:CGRectMake(x, y, 8, 8)];
-        g_longshotDotView.backgroundColor = UIColor.systemRedColor;
+        // v1.0.51 改用**纯红 #FF0000**（老板要求"最红"），UIColor.systemRedColor 是
+        // #FF3B30 偏暖偏暗，画在灵动岛旁边发暗不醒目；纯红最醒目。
+        g_longshotDotView.backgroundColor = [UIColor colorWithRed:1.0 green:0.0
+                                                            blue:0.0 alpha:1.0];
         g_longshotDotView.layer.cornerRadius = 4.0;
         g_longshotDotView.layer.masksToBounds = YES;
         [g_longshotDotWin addSubview:g_longshotDotView];
