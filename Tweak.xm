@@ -280,20 +280,23 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
-            // v1.0.56：硬编码系统指示点位置（灵动岛内右侧，iPhone 15 Pro Max 布局）。
-            // x=screenW/2+5(=220 灵动岛内部右侧像素桥)，y=18（灵动岛垂直中心附近）。
-            CGFloat x = screenW/2.0 + 5.0;
-            CGFloat y = 18.0;
+            // v1.0.57 位置：**相机隐私绿点实测像素中心**（老板 iPhone 14 Pro Max，
+            // Python+Pillow 精确分析图 1 绿点得出）。
+            //   绿点中心 = x=294.9pt, y=19.3pt（屏幕宽 430pt 的 69.1% 处，
+            //   灵动岛水平 ~65% = 桥区域右半）
+            //   红点 view 8×8pt 中心对准绿点 → view origin = (291, 15)
+            CGFloat centerX = 295.0;
+            CGFloat centerY = 19.0;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
-            // v1.0.56 windowLevel 提到 Alert+1(=2001)：v1.0.51 用 StatusBar+5(1005)
-            // 被 SBDynamicIslandWindow 盖住（attached=1 但看不到），抬层级确保红点
-            // 显示在灵动岛窗口之上。
+            // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
+            // StatusBar+5 被 SBDynamicIslandWindow 盖住（attached=1 但看不到）。
             g_longshotDotWin.windowLevel = UIWindowLevelAlert + 1.0;
             g_longshotDotWin.backgroundColor = UIColor.clearColor;
             g_longshotDotWin.userInteractionEnabled = NO;
             g_longshotDotWin.frame = UIScreen.mainScreen.bounds;
-            g_longshotDotView = [[UIView alloc] initWithFrame:CGRectMake(x, y, 8, 8)];
+            g_longshotDotView = [[UIView alloc] initWithFrame:CGRectMake(centerX - 4,
+                                                                        centerY - 4,
+                                                                        8, 8)];
             g_longshotDotView.backgroundColor = [UIColor colorWithRed:1.0 green:0.0
                                                                 blue:0.0 alpha:1.0];
             g_longshotDotView.layer.cornerRadius = 4.0;
