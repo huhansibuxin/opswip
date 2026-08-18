@@ -340,8 +340,8 @@ static void tgk_onLongshotURL(NSURL *url) {
 // URL 由 SB 调 delegate 的 applicationOpenURL:...withResult: 送达。
 // TGK 运行时 MSHookMessageEx hook 这个类的方法（SnapVision 处理前后都会经过我们），
 // 过滤 long-screenshot → toggle 红点。SBMainWorkspace 本身不响应此 selector（死钩，已删）。
-static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id) = NULL;
-
+// 注意：g_openURL_orig 的唯一定义在文件顶部（第 9 行前向声明，tentative definition，
+// 编译器自动零初始化）；此处不再重复定义，避免 C 的"重定义"错误。
 static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
                               BOOL animating, id settings, id origin,
                               BOOL notify, id result) {
