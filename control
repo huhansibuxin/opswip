@@ -4,6 +4,6 @@ Version: 1.0.64
 Architecture: iphoneos-arm64
 Description: Snap Vision 长截图红色指示器(状态栏红点,坐标可调)
 Maintainer: boss
-Author: 小弟
+Author: boss
 Section: Tweaks
 Depends: ellekit, preferenceloader
