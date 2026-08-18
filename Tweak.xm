@@ -10,6 +10,8 @@ static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id);
 static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
                               BOOL animating, id settings, id origin,
                               BOOL notify, id result);
+// v1.0.45 只读探针（定义在文件末尾）：查 SBMainWorkspace.delegate 真相
+static void tgk_probeWorkspace(void);
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
@@ -194,7 +196,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.44 loaded (longshot red-dot armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.45 loaded (probe armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -227,6 +229,15 @@ static void reloadSettings(void) {
                        dispatch_get_main_queue(), ^{ tryHook(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tryHook(); });
+
+        // v1.0.45 探针：v1.0.44 实测 hook 成功但 URL 从未送达该 delegate 方法 →
+        // SBMainWorkspace.delegate 可能不是 SpringBoardHook，URL 走的别的路径。
+        // 延迟 3s（SnapVision 必已加载）后只读探查：
+        //   ① SBMainWorkspace.sharedInstance.delegate / _delegate 是什么类
+        //   ② SBMainWorkspace（纯 ObjC 类）响应哪些 openURL/openApplication selector
+        //   ③ 全类扫描 SnapVision 前缀类清单（只打印类名，不反引用任何 SEL）
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_probeWorkspace(); });
     });
 }
 
@@ -353,4 +364,80 @@ static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
     } @catch (NSException *e) {}
     if (g_openURL_orig)
         g_openURL_orig(self, _cmd, url, application, animating, settings, origin, notify, result);
+}
+
+// ====================================================================
+// v1.0.45 只读探针（纯诊断，绝不崩）：
+//  - v1.0.44 日志铁证：`HOOKED SnapVision.SpringBoardHook applicationOpenURL`
+//    成功，但老板点 long-screenshot URL 后 `hook=SpringBoardHook-openURL`
+//    零次出现 → 该 delegate 方法在运行时从未被 SpringBoard 调用。
+//  - 说明"SpringBoardHook 是 SBMainWorkspace delegate"只是 v1.0.43 探针的
+//    推断（类响应 selector=1 ≠ 方法被调用），实际 URL 送达路径另有其门。
+//  - 本探针只读查询：KVC 读 delegate（不发消息）、instancesRespondToSelector
+//    （纯 ObjC 类安全）、class_getName 打印 SnapVision 类清单（安全）。
+//  - ⚠️ 绝不 sel_getName / 绝不 respondsToSelector Swift 类（v1.0.43 教训）。
+// ====================================================================
+static void tgk_probeWorkspace(void) {
+    @try {
+        Class wsCls = objc_getClass("SBMainWorkspace");
+        if (!wsCls) { tgk_dbg(@"[TGK][probe] no SBMainWorkspace class"); return; }
+        SEL sharedSel = NSSelectorFromString(@"sharedInstance");
+        if (!sharedSel || ![wsCls respondsToSelector:sharedSel]) {
+            tgk_dbg(@"[TGK][probe] SBMainWorkspace no sharedInstance selector");
+        } else {
+            id ws = ((id (*)(id, SEL))objc_msgSend)((id)wsCls, sharedSel);
+            tgk_dbg(@"[TGK][probe] SBMainWorkspace shared=%p", ws);
+            if (ws) {
+                NSArray *keys = @[@"delegate", @"_delegate", @"delegateRef"];
+                for (NSString *k in keys) {
+                    @try {
+                        id del = [ws valueForKey:k];
+                        tgk_dbg(@"[TGK][probe] ws.%@ = %p class=%s", k, del,
+                                del ? class_getName(object_getClass(del)) : "(nil)");
+                    } @catch (NSException *e) {
+                        tgk_dbg(@"[TGK][probe] ws.%@ KVC-exc %@", k, e.name);
+                    }
+                }
+            }
+        }
+        // SBMainWorkspace 是纯 ObjC 类 → instancesRespondToSelector 安全
+        NSArray *cand = @[
+            @"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:",
+            @"openURL:withApplication:withOptions:withResult:",
+            @"openURL:withApplication:options:",
+            @"openURL:withOptions:",
+            @"openURL:",
+            @"openApplication:withOptions:withResult:",
+            @"openApplication:withOptions:",
+            @"openApplication:",
+            @"_openURL:",
+            @"handleOpenURL:",
+            @"application:openURL:options:",
+            @"openURL:withApplication:withResult:",
+        ];
+        for (NSString *s in cand) {
+            SEL sel = NSSelectorFromString(s);
+            if (!sel) continue;
+            if ([wsCls instancesRespondToSelector:sel])
+                tgk_dbg(@"[TGK][probe] SBMainWorkspace RESP %@", s);
+        }
+        // SnapVision 前缀类清单（只 class_getName，安全）
+        int n = objc_getClassList(NULL, 0);
+        Class *buf = (Class *)malloc(sizeof(Class) * n);
+        if (buf) {
+            objc_getClassList(buf, n);
+            int cnt = 0;
+            for (int i = 0; i < n && cnt < 30; i++) {
+                const char *cn = class_getName(buf[i]);
+                if (cn && strstr(cn, "SnapVision")) {
+                    tgk_dbg(@"[TGK][probe] Snap class: %s", cn);
+                    cnt++;
+                }
+            }
+            free(buf);
+        }
+        tgk_dbg(@"[TGK][probe] done");
+    } @catch (NSException *e) {
+        tgk_dbg(@"[TGK][probe] outer-exc %@", e.name);
+    }
 }
