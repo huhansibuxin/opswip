@@ -241,23 +241,43 @@ static void tgk_dbg(NSString *fmt, ...) {
     }
 }
 
-// 显示/隐藏"录屏红点"（系统隐私指示器层，长截图截不到）
+// 自定义小红点 UIWindow（灵动岛内偏右位置，仿系统相机绿点；老板说截图截进去也接受）
+static UIWindow *g_longshotDotWin = nil;
+static UIView  *g_longshotDotView = nil;
+
 static void tgk_setLongshotIndicator(BOOL on) {
-    Class cls = objc_getClass("SBRecordingIndicatorManager");
-    if (!cls) { tgk_dbg(@"[TGK][long] SBRecordingIndicatorManager NOT found"); return; }
-    id mgr = nil;
-    if ([cls respondsToSelector:@selector(sharedInstance)]) {
-        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedInstance));
-    } else if ([cls respondsToSelector:@selector(sharedManager)]) {
-        mgr = ((id (*)(id, SEL))objc_msgSend)(cls, @selector(sharedManager));
-    }
-    if (!mgr) { tgk_dbg(@"[TGK][long] no singleton on SBRecordingIndicatorManager"); return; }
-    if ([mgr respondsToSelector:@selector(setIndicatorVisible:)]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(mgr, @selector(setIndicatorVisible:), on);
-        tgk_dbg(@"[TGK][long] setIndicatorVisible:%d OK (mgr=%s)", on,
-                class_getName(object_getClass(mgr)));
+    if (on) {
+        if (g_longshotDotWin) { tgk_dbg(@"[TGK][long] dot: already shown"); return; }
+        UIWindowScene *scene = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene*)s; break; }
+        }
+        if (!scene) { tgk_dbg(@"[TGK][long] dot: no UIWindowScene"); return; }
+        CGFloat screenW = UIScreen.mainScreen.bounds.size.width;            // iPhone15,3 = 393
+        CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
+        if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
+        // 位置：动态岛中心偏右 ~18pt（仿相机绿点），垂直居中于状态栏
+        CGFloat x = screenW/2.0 + 18.0;                                     // ~214.5
+        CGFloat y = safeTop/2.0 - 4.0;                                      // ~20.5
+        g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
+        g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 1.0;        // 比状态栏高
+        g_longshotDotWin.backgroundColor = UIColor.clearColor;
+        g_longshotDotWin.userInteractionEnabled = NO;
+        g_longshotDotView = [[UIView alloc] initWithFrame:CGRectMake(x, y, 8, 8)];
+        g_longshotDotView.backgroundColor = UIColor.systemRedColor;
+        g_longshotDotView.layer.cornerRadius = 4.0;
+        g_longshotDotView.layer.masksToBounds = YES;
+        [g_longshotDotWin addSubview:g_longshotDotView];
+        g_longshotDotWin.hidden = NO;
+        tgk_dbg(@"[TGK][long] dot: shown x=%.1f y=%.1f (screenW=%.1f safeTop=%.1f)",
+                x, y, screenW, safeTop);
     } else {
-        tgk_dbg(@"[TGK][long] mgr NOT respond setIndicatorVisible:");
+        if (!g_longshotDotWin) { tgk_dbg(@"[TGK][long] dot: already hidden"); return; }
+        g_longshotDotWin.hidden = YES;
+        [g_longshotDotView removeFromSuperview];
+        g_longshotDotView = nil;
+        g_longshotDotWin = nil;
+        tgk_dbg(@"[TGK][long] dot: hidden");
     }
 }
 
@@ -279,14 +299,22 @@ static void tgk_onLongshotURL(NSURL *url) {
 - (void)openURL:(NSURL *)url
         options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
 completionHandler:(void (^)(BOOL success))completion {
-    if (tgk_isLongshotURL(url)) tgk_onLongshotURL(url);
+    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=UIApp-opt-cb"); tgk_onLongshotURL(url); }
     %orig;
+}
+- (BOOL)openURL:(NSURL *)url {
+    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=UIApp-openURL"); tgk_onLongshotURL(url); }
+    return %orig;
 }
 %end
 
 %hook LSApplicationWorkspace
 - (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
-    if (tgk_isLongshotURL(url)) tgk_onLongshotURL(url);
+    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=LSAW-opt-err"); tgk_onLongshotURL(url); }
+    return %orig;
+}
+- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options {
+    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=LSAW-opt"); tgk_onLongshotURL(url); }
     return %orig;
 }
 %end
