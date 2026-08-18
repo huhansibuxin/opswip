@@ -42,6 +42,8 @@ static void tgk_armCaptureHooks(void);
 // 两个独立开关（与 PreferenceLoader 的 Root.plist 保持一致）
 static NSString *const kDragKey  = @"disableFloatingSwipe"; // 禁用窗口拖动
 static NSString *const kTapKey   = @"disableFloatingTap";   // 禁用窗口点按
+// v1.0.52：Snap Vision 长截图指示器开关（默认开；与 Preferences.plist 一致）
+static NSString *const kSnapVisionKey = @"snapVisionIndicator";
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disableDrag = NO;
@@ -198,7 +200,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.51 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.52 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -335,15 +337,11 @@ static void tgk_setLongshotIndicator(BOOL on) {
         CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
         CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
         if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
-        // v1.0.51 位置：灵动岛**中央像素桥**（iPhone 15 Pro Max = x≈220, y≈15）
-        // —— 完全仿图 2 那个橙色录音指示点。灵动岛是物理挖孔：左挖孔（TrueDepth 摄像
-        // 头）和右挖孔（面容模组）之间有一条窄窄的像素桥（OLED 像素区），系统相机
-        // 绿点/录音黄点/录屏红点全显示在这条像素桥上。**v1.0.41~v1.0.50 的红点都画在
-        // 挖孔上 = 永远黑**，从 v1.0.50 移到最左边后（避开挖孔但偏离了系统指示点位置），
-        // 老板实测确认有效像素区就在像素桥 → 必须精确打在这条桥上。
-        // 坐标：screenW/2+5（屏幕中心偏右 5pt = 像素桥中心 ≈ 220pt），
-        //       y=15（灵动岛顶部，仿橙色指示点 y 位置）。
-        CGFloat x = screenW/2.0 + 5.0;
+        // v1.0.52 位置：老板画红圈指定——**灵动岛右侧与信号栏之间的空隙**
+        // （图 3 红圈中心 ≈ x=280, y=15，屏幕宽 430pt 的 63% 处）。
+        // 该区域在状态栏内但**不在灵动岛挖孔里**，有 OLED 像素，红点一定可见。
+        // 老板拍板："放在状态栏手机信号那个位置前面一点点，绝对不要放在挖孔"。
+        CGFloat x = 285.0;
         CGFloat y = 15.0;
         g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
         // v1.0.51 windowLevel 抬到 StatusBar+5（保险：灵动岛容器在 SB 里层级很高，
@@ -538,12 +536,15 @@ static void tgk_resetDotTimer(void) {
 }
 
 // 每个 provider 独立 hook 函数（各自转发原 IMP，互不干扰）
+// v1.0.52：开关 snapVisionIndicator 关闭时只转发不亮红点（默认开）
 static id tgk_hookedCaptureDefault(id self, SEL _cmd) {
     @try {
-        tgk_dbg(@"[TGK][long] capture: hit _SBDefaultScreenshotProvider");
-        g_longshot_active = YES;
-        tgk_setLongshotIndicator(YES);
-        tgk_resetDotTimer();
+        if (tgk_bool(kSnapVisionKey, YES)) {
+            tgk_dbg(@"[TGK][long] capture: hit _SBDefaultScreenshotProvider");
+            g_longshot_active = YES;
+            tgk_setLongshotIndicator(YES);
+            tgk_resetDotTimer();
+        }
     } @catch (NSException *e) {}
     if (g_capOrigDefault) return g_capOrigDefault(self, _cmd);
     return nil;
@@ -551,10 +552,12 @@ static id tgk_hookedCaptureDefault(id self, SEL _cmd) {
 
 static id tgk_hookedCaptureMain(id self, SEL _cmd) {
     @try {
-        tgk_dbg(@"[TGK][long] capture: hit _SBMainScreenScreenshotProvider");
-        g_longshot_active = YES;
-        tgk_setLongshotIndicator(YES);
-        tgk_resetDotTimer();
+        if (tgk_bool(kSnapVisionKey, YES)) {
+            tgk_dbg(@"[TGK][long] capture: hit _SBMainScreenScreenshotProvider");
+            g_longshot_active = YES;
+            tgk_setLongshotIndicator(YES);
+            tgk_resetDotTimer();
+        }
     } @catch (NSException *e) {}
     if (g_capOrigMain) return g_capOrigMain(self, _cmd);
     return nil;

@@ -1,8 +1,8 @@
 Package: com.boss.trollgesturekiller
 Name: TrollGestureKiller
-Version: 1.0.51
+Version: 1.0.52
 Architecture: iphoneos-arm64
-Description: 禁用 TrollOpenJB 窗口滑动/点击手势 + 长截图红点(灵动岛中央像素桥+纯红,仿系统指示点位置)
+Description: 禁用 TrollOpenJB 手势 + 长截图红点(灵动岛右侧与信号栏之间空隙+纯红)+Snap Vision 指示器设置开关默认开
 Maintainer: boss
 Author: 小弟
 Section: Tweaks
