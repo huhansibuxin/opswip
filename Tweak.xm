@@ -5,6 +5,11 @@
 #import <CoreFoundation/CoreFoundation.h>
 
 static void tgk_dbg(NSString *fmt, ...);   // v1.0.40 长截图调试日志（定义在文件末尾）
+// v1.0.44 hook SnapVision.SpringBoardHook 的前向声明（定义在文件末尾）
+static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id) = NULL;
+static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
+                              BOOL animating, id settings, id origin,
+                              BOOL notify, id result);
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
