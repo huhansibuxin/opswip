@@ -280,14 +280,14 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            // v1.0.58 位置：Python+Pillow 二次像素分析得**绿点与红点同框对照**精确坐标。
-            // 图 2（相机 app + 长截图同时显示）分析：
-            //   相机绿点 = x=298.0pt, y=18.7pt（屏幕 69.5%）
-            //   v1.0.57 红点 = x=292.6pt（屏幕 68.1%）
-            //   红点偏左 5.3pt → 必须往右 5.3pt 才能完全重合绿点
-            // 红点 view 8×8pt 中心对准绿点中心 → view origin = (294, 15)
-            CGFloat centerX = 298.0;
-            CGFloat centerY = 18.7;
+            // v1.0.59 位置：**聚类分析修正真绿点坐标**。
+            // v1.0.57/58 的 find_color 质心扫描把相机 app 绿色 UI 误当绿点（x=298
+            // 是误判，越改越右）。本次用**连通块聚类**锁定真正系统绿点：
+            //   相机绿点(真) = x=234.5pt, y=29.4pt（灵动岛内 66% 偏右、垂直中心）
+            //   v1.0.57 红点 = x=292.5pt, y=18.7pt（太右 58pt、太靠上 10.7pt）
+            // 红点 view 8×8pt 中心对准绿点中心。
+            CGFloat centerX = 234.5;
+            CGFloat centerY = 29.4;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
             // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
             // StatusBar+5 被 SBDynamicIslandWindow 盖住（attached=1 但看不到）。
