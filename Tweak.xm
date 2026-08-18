@@ -280,13 +280,12 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            // v1.0.60 位置：**灵动岛外部、与绿点同一水平线**。
-            // 老板实测 v1.0.59 (x=234.5, y=29.4) 红点与绿点重叠但**显示不出来**——
-            // 灵动岛（含像素桥）是系统合成器级黑色渲染层，第三方窗口（哪怕
-            // windowLevel 2001）无法穿透，只有系统自己的指示器能显示在岛内。
-            // → 红点放灵动岛**右侧外面**（v1.0.52 老板画圈 x=285 验证过可见），
-            //   y 与绿点同水平线（绿点 y=29.4）。视觉：红点与绿点并列同高。
-            CGFloat centerX = 285.0;
+            // v1.0.61 位置：老板实测 v1.0.60 (x=285) "在灵动岛和信号中间但太靠左"，
+            // 要求"往右移几 PT 靠近信号(4个竖条)但别挨着"。
+            //   v1.0.60 红点实测 = x=282.7pt
+            //   信号格左边缘 ≈ x=309pt
+            //   目标：红点 8pt 右边缘距信号格左 ~8pt → centerX = 297（右移 12pt）
+            CGFloat centerX = 297.0;
             CGFloat centerY = 29.4;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
             // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
