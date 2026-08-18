@@ -31,9 +31,9 @@
 			<key>default</key>
 			<true/>
 			<key>defaults</key>
-			<string>com.boss.snapvision</string>
+			<string>com.boss.snapindicator</string>
 			<key>PostNotification</key>
-			<string>com.boss.snapvision-updated</string>
+			<string>com.boss.snapindicator-updated</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -47,9 +47,9 @@
 			<key>default</key>
 			<string>294</string>
 			<key>defaults</key>
-			<string>com.boss.snapvision</string>
+			<string>com.boss.snapindicator</string>
 			<key>PostNotification</key>
-			<string>com.boss.snapvision-updated</string>
+			<string>com.boss.snapindicator-updated</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -63,9 +63,9 @@
 			<key>default</key>
 			<string>29.4</string>
 			<key>defaults</key>
-			<string>com.boss.snapvision</string>
+			<string>com.boss.snapindicator</string>
 			<key>PostNotification</key>
-			<string>com.boss.snapvision-updated</string>
+			<string>com.boss.snapindicator-updated</string>
 		</dict>
 	</array>
 	<key>title</key>

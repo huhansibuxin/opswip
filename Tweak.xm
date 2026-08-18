@@ -17,8 +17,8 @@
 // ====================================================================
 
 static NSString *const kSnapVisionKey = @"snapVisionIndicator";
-static NSString *const kDefaultsDomain = @"com.boss.snapvision";
-static NSString *const kSettingsChanged = @"com.boss.snapvision-updated";
+static NSString *const kDefaultsDomain = @"com.boss.snapindicator";
+static NSString *const kSettingsChanged = @"com.boss.snapindicator-updated";
 
 // 读 BOOL 开关（直连 cfprefsd 取新鲜值）
 static BOOL tgk_bool(NSString *key, BOOL def) {
