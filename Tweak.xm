@@ -189,7 +189,38 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.42 loaded (longshot red-dot armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.43 loaded (longshot red-dot armed)");
+
+    // v1.0.43 诊断：延迟全类扫描，定位 SnapVision 真实 hook 目标类
+    // （Ghidra 对 Swift 二进制的交叉引用有误差，反编译结论不可信，改用运行时实测）
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        SEL selOpen = NSSelectorFromString(@"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:");
+        SEL selCap  = NSSelectorFromString(@"captureScreenshot");
+        SEL selMin  = NSSelectorFromString(@"minimizeCurrentFloatingWindow");
+        int n = objc_getClassList(NULL, 0);
+        Class *classes = (Class *)malloc(sizeof(Class) * n);
+        objc_getClassList(classes, n);
+        tgk_dbg(@"[TGK][scan] begin full scan (%d classes)", n);
+        for (int i = 0; i < n; i++) {
+            Class c = classes[i];
+            const char *cn = class_getName(c);
+            if (!cn) continue;
+            BOOL hasOpen  = class_getInstanceMethod(c, selOpen) != NULL;
+            BOOL hasCap   = class_getInstanceMethod(c, selCap)  != NULL;
+            BOOL hasMin   = class_getInstanceMethod(c, selMin)  != NULL;
+            BOOL isSB    = strstr(cn, "SBMainWorkspace") || strstr(cn, "SBWorkspace") ||
+                           strstr(cn, "SpringBoard") || strstr(cn, "SBApplication");
+            BOOL isSnap  = strstr(cn, "SnapVision") || strstr(cn, "Screenshot") ||
+                           strstr(cn, "LongCapture") || strstr(cn, "ScreenshotProvider");
+            if (hasOpen || hasCap || hasMin || isSB || isSnap) {
+                tgk_dbg(@"[TGK][scan] cls=%s openURL=%d capture=%d min=%d", cn,
+                        hasOpen, hasCap, hasMin);
+            }
+        }
+        free(classes);
+        tgk_dbg(@"[TGK][scan] end scan");
+    });
 }
 
 %hook UIView
