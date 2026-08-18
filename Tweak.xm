@@ -12,8 +12,8 @@ static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
                               BOOL notify, id result);
 // v1.0.45 只读探针（定义在文件末尾）：查 SBMainWorkspace.delegate 真相
 static void tgk_probeWorkspace(void);
-// v1.0.46 长截图会话 hook（定义在文件末尾）：SnapVisionLongScreenshotSession init/dealloc
-static void tgk_armSessionHooks(void);
+// v1.0.47 截图 provider hook（定义在文件末尾）：captureScreenshot → 红点 on + 5s 自动 off
+static void tgk_armCaptureHooks(void);
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
@@ -198,7 +198,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.46 loaded (session-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.47 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -241,17 +241,19 @@ static void reloadSettings(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_probeWorkspace(); });
 
-        // v1.0.46：v1.0.45 探针坐实 —— SBMainWorkspace 无 delegate 属性（KVC 全
-        // NSUnknownKeyException）、不响应任何 openURL selector → SnapVision 不靠
-        // SBMainWorkspace delegate 收 URL。但探针白捡到长截图"会话"类：
-        //   _TtC10SnapVision...SnapVisionLongScreenshotSession
-        // 长截图开始=创建会话对象，停止=销毁它 → hook 它的 init(dealloc) 精确捕获
-        // 开始(结束)，完全不依赖 URL 机制。init 签名 @@:、dealloc v@: 通用，零风险。
-        // 类名带随机 P33 哈希 → 用子串扫描定位（安全）。
+        // v1.0.46 结论（v1.0.47 据此改向）：hook `SnapVisionLongScreenshotSession`
+        // 的 init/dealloc —— init 从不触发（Swift 类走带参初始化，无参 init 是死钩，
+        // 红点从不亮），dealloc 虽触发但在 Swift 对象析构链里干预 UI/写文件导致
+        // 第二次点停止时 SnapVision 释放流程崩溃（无 SpringBoard .ips，异常退出）。
+        // → v1.0.47 弃用 session hook，改 hook 系统 ObjC 类 _SBDefaultScreenshotProvider
+        //   /_SBMainScreenScreenshotProvider 的 captureScreenshot（探针坐实 capture=1，
+        //   长截图期间每张都调；系统类 hook 安全，绝无 Swift 析构风险）：
+        //   capture 命中 → 红点 on + 5s 定时器自动 off（停止长截图后无新截图自动灭）。
+        //   ⚠️ 只 hook 签名 "@@:"（无参返回 id）的 captureScreenshot，防签名不匹配。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ tgk_armSessionHooks(); });
+                       dispatch_get_main_queue(), ^{ tgk_armCaptureHooks(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ tgk_armSessionHooks(); });
+                       dispatch_get_main_queue(), ^{ tgk_armCaptureHooks(); });
     });
 }
 
@@ -457,81 +459,71 @@ static void tgk_probeWorkspace(void) {
 }
 
 // ====================================================================
-// v1.0.46 长截图会话 hook：SnapVisionLongScreenshotSession init / dealloc
-//  - 依据：v1.0.45 探针坐实 SBMainWorkspace 无 delegate、不响应 openURL →
-//    URL 机制不可依赖。但类清单里有
-//    `_TtC10SnapVisionP33_...SnapVisionLongScreenshotSession`（长截图会话类）。
-//  - 机制：长截图开始 = 创建会话对象(init)，停止 = 销毁(dealloc)。
-//    hook init → 红点 on；hook dealloc → 红点 off。不依赖 URL 如何送达。
-//  - 签名：init 返回 id 无参(@@:)、dealloc void 无参(v@:)，通用标准签名，
-//    与 Swift 导出一致，零签名风险（对比 captureScreenshot 有参有返回值，危险）。
-//  - 类名带随机 P33 哈希 → 子串扫描定位（class_getName strstr，安全）。
-//  - 防崩：MSHookMessageEx + @try + class_getInstanceMethod 先验 selector；
-//    转发必须返回原实现结果（init 返回 self），dealloc 转发后不再碰 self。
+// v1.0.47 截图 provider hook：_SBDefaultScreenshotProvider / _SBMainScreenScreenshotProvider
+//  - 依据：v1.0.46 实测 —— SnapVisionLongScreenshotSession 的 init 从不触发（Swift
+//    带参初始化，无参 init 死钩），dealloc 在 Swift 析构链里干预导致关闭长截图时崩。
+//    → 改 hook **系统 ObjC 类** 的 captureScreenshot（探针坐实 capture=1，长截图期间
+//    每张截图都调；系统类方法表 SEL 可信，hook 安全，无 Swift 析构风险）。
+//  - 红点逻辑：capture 命中 → 红点 on + 重置 5s 定时器；定时器触发（5s 无新截图，
+//    即长截图已停止）→ 红点 off。不依赖 URL 机制。
+//  - ⚠️ 签名防崩：hook 前用 method_getTypeEncoding 读签名，只 hook "@@:"（无参返回
+//    id）的 captureScreenshot；其他签名（有参）打日志跳过，绝不猜参转发（会崩）。
+//  - 注意：系统普通截屏（双击侧键）也走 captureScreenshot → 单张截图也会亮红点，
+//    5s 后自动灭。可接受；若老板嫌烦后续加"1s 内连续 2 次 capture 才亮"判定。
 // ====================================================================
-static BOOL g_sessHooked = NO;
-static id (*g_sessInit_orig)(id, SEL) = NULL;
-static void (*g_sessDealloc_orig)(id, SEL) = NULL;
+static BOOL g_capHooked = NO;
+static id (*g_capOrig)(id, SEL) = NULL;
+static NSTimer *g_dotTimer = nil;
 
-static id tgk_hookedSessInit(id self, SEL _cmd) {
+static void tgk_dotOffAfterDelay(void) {
+    g_longshot_active = NO;
+    tgk_setLongshotIndicator(NO);
+    tgk_dbg(@"[TGK][long] timer: 5s no capture -> dot off");
+}
+
+static void tgk_resetDotTimer(void) {
+    [g_dotTimer invalidate];
+    g_dotTimer = [NSTimer scheduledTimerWithTimeInterval:5.0 repeats:NO block:^(NSTimer *timer) {
+        tgk_dotOffAfterDelay();
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:g_dotTimer forMode:NSRunLoopCommonModes];
+}
+
+static id tgk_hookedCapture(id self, SEL _cmd) {
     @try {
-        tgk_dbg(@"[TGK][long] session: init %s", class_getName(object_getClass(self)));
+        tgk_dbg(@"[TGK][long] capture: hit %s", class_getName(object_getClass(self)));
         g_longshot_active = YES;
         tgk_setLongshotIndicator(YES);
+        tgk_resetDotTimer();
     } @catch (NSException *e) {}
-    if (g_sessInit_orig) return g_sessInit_orig(self, _cmd);
-    return self;
+    if (g_capOrig) return g_capOrig(self, _cmd);
+    return nil;
 }
 
-static void tgk_hookedSessDealloc(id self, SEL _cmd) {
+static void tgk_armCaptureHooks(void) {
+    if (g_capHooked) return;
     @try {
-        tgk_dbg(@"[TGK][long] session: dealloc");
-        g_longshot_active = NO;
-        tgk_setLongshotIndicator(NO);
-    } @catch (NSException *e) {}
-    if (g_sessDealloc_orig) g_sessDealloc_orig(self, _cmd);
-}
-
-// 按子串找类（安全：只 class_getName + strstr）
-static Class tgk_findClassBySubstr(const char *sub) {
-    int n = objc_getClassList(NULL, 0);
-    Class *buf = (Class *)malloc(sizeof(Class) * n);
-    if (!buf) return nil;
-    objc_getClassList(buf, n);
-    Class found = nil;
-    for (int i = 0; i < n; i++) {
-        const char *cn = class_getName(buf[i]);
-        if (cn && strstr(cn, sub)) { found = buf[i]; break; }
-    }
-    free(buf);
-    return found;
-}
-
-static void tgk_armSessionHooks(void) {
-    if (g_sessHooked) return;
-    @try {
-        Class sess = tgk_findClassBySubstr("SnapVisionLongScreenshotSession");
-        if (!sess) { tgk_dbg(@"[TGK][long] session class not loaded yet"); return; }
-        // 只打印方法数量（绝不 sel_getName —— v1.0.43 教训）
-        unsigned int mc = 0;
-        class_copyMethodList(sess, &mc);
-        tgk_dbg(@"[TGK][long] session class=%s methods=%u",
-                class_getName(sess), mc);
-        SEL initSel = NSSelectorFromString(@"init");
-        SEL deallocSel = NSSelectorFromString(@"dealloc");
-        BOOL hasInit = initSel && class_getInstanceMethod(sess, initSel);
-        BOOL hasDealloc = deallocSel && class_getInstanceMethod(sess, deallocSel);
-        tgk_dbg(@"[TGK][long] session has init=%d dealloc=%d", hasInit, hasDealloc);
-        if (hasInit) {
-            MSHookMessageEx(sess, initSel, (IMP)tgk_hookedSessInit, (IMP *)&g_sessInit_orig);
-            tgk_dbg(@"[TGK][long] session HOOKED init");
+        NSArray *names = @[@"_SBDefaultScreenshotProvider",
+                           @"_SBMainScreenScreenshotProvider"];
+        SEL capSel = NSSelectorFromString(@"captureScreenshot");
+        for (NSString *cn in names) {
+            Class cls = objc_getClass(cn.UTF8String);
+            if (!cls) { tgk_dbg(@"[TGK][long] capture: %@ not loaded", cn); continue; }
+            Method m = class_getInstanceMethod(cls, capSel);
+            if (!m) { tgk_dbg(@"[TGK][long] capture: %@ no captureScreenshot", cn); continue; }
+            const char *enc = method_getTypeEncoding(m);
+            tgk_dbg(@"[TGK][long] capture: %@ encoding=%s", cn, enc ? enc : "(null)");
+            // 只 hook 无参返回 id 的签名（@@:），其他签名绝不 hook（签名不匹配会崩）
+            if (!enc || strcmp(enc, "@@:") != 0) {
+                tgk_dbg(@"[TGK][long] capture: %@ skip (non-@@: signature)", cn);
+                continue;
+            }
+            if (g_capOrig) { tgk_dbg(@"[TGK][long] capture: already hooked"); return; }
+            MSHookMessageEx(cls, capSel, (IMP)tgk_hookedCapture, (IMP *)&g_capOrig);
+            tgk_dbg(@"[TGK][long] capture: HOOKED %@ captureScreenshot", cn);
+            g_capHooked = YES;
         }
-        if (hasDealloc) {
-            MSHookMessageEx(sess, deallocSel, (IMP)tgk_hookedSessDealloc, (IMP *)&g_sessDealloc_orig);
-            tgk_dbg(@"[TGK][long] session HOOKED dealloc");
-        }
-        g_sessHooked = (hasInit || hasDealloc);
     } @catch (NSException *e) {
-        tgk_dbg(@"[TGK][long] session hook exc %@", e.name);
+        tgk_dbg(@"[TGK][long] capture hook exc %@", e.name);
     }
 }
