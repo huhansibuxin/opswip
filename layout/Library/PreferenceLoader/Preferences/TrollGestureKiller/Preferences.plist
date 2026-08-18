@@ -78,6 +78,8 @@
 			<string>红点 X 坐标</string>
 			<key>key</key>
 			<string>snapVisionDotX</string>
+			<key>placeholder</key>
+			<string>294</string>
 			<key>default</key>
 			<string>294</string>
 			<key>defaults</key>
@@ -92,6 +94,8 @@
 			<string>红点 Y 坐标</string>
 			<key>key</key>
 			<string>snapVisionDotY</string>
+			<key>placeholder</key>
+			<string>29.4</string>
 			<key>default</key>
 			<string>29.4</string>
 			<key>defaults</key>

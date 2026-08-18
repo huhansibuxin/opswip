@@ -257,12 +257,16 @@ static BOOL tgk_isNoArgIdEncoding(const char *enc) {
 // 改回**固定坐标**：iPhone 15 Pro Max（430pt 屏）灵动岛居中(155~275)、指示点显示在
 // 内部右侧 → x=220, y=18。windowLevel 提到 Alert+1(2001)：v1.0.51 的 StatusBar+5
 // (1005) 可能仍被 SBDynamicIslandWindow 盖住（attached=1 但看不到），抬层级解决。
-// v1.0.63 可配置红点坐标：设置里 snapVisionDotX / snapVisionDotY 可调（默认 294 / 29.4）
+// v1.0.64 可配置红点坐标：设置里 snapVisionDotX / snapVisionDotY 可调（默认 294 / 29.4）
+// 用户清空输入框时存储为空字符串 → floatValue=0 → 必须回退默认，否则红点飞出屏幕。
 static CGFloat tgk_dotCoord(NSString *key, CGFloat def) {
     @try {
         NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
         id v = [d objectForKey:key];
-        if (v) return [v floatValue];
+        if (v) {
+            CGFloat val = [v floatValue];
+            if (val > 0.0) return val;   // 无效/0/空 → 回退默认
+        }
     } @catch (NSException *e) {}
     return def;
 }
