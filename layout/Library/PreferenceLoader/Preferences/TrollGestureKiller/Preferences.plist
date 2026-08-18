@@ -71,6 +71,34 @@
 			<key>PostNotification</key>
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>红点 X 坐标</string>
+			<key>key</key>
+			<string>snapVisionDotX</string>
+			<key>default</key>
+			<string>294</string>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>红点 Y 坐标</string>
+			<key>key</key>
+			<string>snapVisionDotY</string>
+			<key>default</key>
+			<string>29.4</string>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
 	</array>
 	<key>title</key>
 	<string>TrollGestureKiller</string>

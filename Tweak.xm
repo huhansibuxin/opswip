@@ -257,6 +257,16 @@ static BOOL tgk_isNoArgIdEncoding(const char *enc) {
 // 改回**固定坐标**：iPhone 15 Pro Max（430pt 屏）灵动岛居中(155~275)、指示点显示在
 // 内部右侧 → x=220, y=18。windowLevel 提到 Alert+1(2001)：v1.0.51 的 StatusBar+5
 // (1005) 可能仍被 SBDynamicIslandWindow 盖住（attached=1 但看不到），抬层级解决。
+// v1.0.63 可配置红点坐标：设置里 snapVisionDotX / snapVisionDotY 可调（默认 294 / 29.4）
+static CGFloat tgk_dotCoord(NSString *key, CGFloat def) {
+    @try {
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDefaultsDomain];
+        id v = [d objectForKey:key];
+        if (v) return [v floatValue];
+    } @catch (NSException *e) {}
+    return def;
+}
+
 static void tgk_setLongshotIndicator(BOOL on) {
     if (on) {
         // 窗口已存在但被 hidden → 复用并显示（长截图运行期间稳定复用同一窗口）
@@ -280,10 +290,11 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            // v1.0.62 位置：老板实测 v1.0.61 (x=297) "右移 12pt 稍微多了一点"，
-            // 改右移 9pt → 往左回 3pt → centerX = 294。y=29.4 不变。
-            CGFloat centerX = 294.0;
-            CGFloat centerY = 29.4;
+            // v1.0.63 坐标可配置：设置里 snapVisionDotX/snapVisionDotY 可调，
+            // 默认 294 / 29.4（灵动岛右侧外、与绿点同水平线、距信号格 ~11pt）。
+            // 用户在设置改坐标后，下次长截图自动按新坐标显示（无需重启）。
+            CGFloat centerX = tgk_dotCoord(@"snapVisionDotX", 294.0);
+            CGFloat centerY = tgk_dotCoord(@"snapVisionDotY", 29.4);
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
             // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
             // StatusBar+5 被 SBDynamicIslandWindow 盖住（attached=1 但看不到）。
