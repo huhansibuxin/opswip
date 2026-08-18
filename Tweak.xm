@@ -470,7 +470,7 @@ static void tgk_probeWorkspace(void) {
 //    转发必须返回原实现结果（init 返回 self），dealloc 转发后不再碰 self。
 // ====================================================================
 static BOOL g_sessHooked = NO;
-static void (*g_sessInit_orig)(id, SEL) = NULL;
+static id (*g_sessInit_orig)(id, SEL) = NULL;
 static void (*g_sessDealloc_orig)(id, SEL) = NULL;
 
 static id tgk_hookedSessInit(id self, SEL _cmd) {
