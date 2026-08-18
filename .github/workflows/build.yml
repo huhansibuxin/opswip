@@ -2,7 +2,7 @@ name: Build TrollGestureKiller
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, snapvision]
   workflow_dispatch:
 
 jobs:
@@ -36,27 +36,24 @@ jobs:
       - name: Build
         run: make package FINALPACKAGE=1
 
-      - name: Re-sign and ensure TweakInject layout
+      - name: Re-sign dylib (generic)
         run: |
-          # theos 已按 INSTALL_PATH=/usr/lib/TweakInject 把 dylib+plist 装到 TweakInject。
-          # 这里只兜底：若某些 theos 版本仍装在默认目录, 复制到 TweakInject; 并 ldid -S 重签确保 ElleKit 加载。
-          # 用 guard 避免“源路径==目标路径”时 cp 报 identical 退出 1（9ff5666 构建因此失败的根因）。
+          # 通用 re-sign：不管 dylib 叫什么名(TrollGestureKiller/SnapVision)、装到哪个目录
+          # (TweakInject / MobileSubstrate/DynamicLibraries)，找到后 ldid -S 重签确保 ElleKit 加载。
+          # dylib 落盘目录由 Makefile 的 *_INSTALL_PATH 决定，theos 打包时已放对，无需挪动。
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
+          [ -z "$DEB" ] && { echo "!! no deb found"; exit 1; }
           WORK=/tmp/tgk_pkg
           rm -rf "$WORK"
           mkdir -p "$WORK/root"
           dpkg-deb -x "$DEB" "$WORK/root"
           dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
-          DEST="$WORK/root/var/jb/usr/lib/TweakInject"
-          mkdir -p "$DEST"
-          for f in TrollGestureKiller.dylib TrollGestureKiller.plist; do
-            src=$(find "$WORK/root" -name "$f" | head -1)
-            [ -z "$src" ] && { echo "!! missing $f"; exit 1; }
-            if [ "$src" != "$DEST/$f" ]; then cp -f "$src" "$DEST/$f"; echo "copied $f -> TweakInject"; else echo "$f already in TweakInject (no copy)"; fi
-          done
-          ldid -S "$DEST/TrollGestureKiller.dylib"
-          echo "re-signed dylib"
+          DYLIB=$(find "$WORK/root" -name '*.dylib' | head -1)
+          echo "dylib: $DYLIB"
+          [ -z "$DYLIB" ] && { echo "!! no dylib found"; exit 1; }
+          ldid -S "$DYLIB"
+          echo "re-signed: $DYLIB"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
@@ -64,5 +61,5 @@ jobs:
       - name: Upload deb
         uses: actions/upload-artifact@v4
         with:
-          name: TrollGestureKiller
+          name: SnapVision
           path: packages/*.deb
