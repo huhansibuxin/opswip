@@ -1,8 +1,8 @@
 Package: com.boss.trollgesturekiller
 Name: TrollGestureKiller
-Version: 1.0.38
+Version: 1.0.39
 Architecture: iphoneos-arm64
-Description: 禁用 TrollOpenJB 窗口滑动/点击手势 + 仅微信输入法(wetype)分屏~4秒自动收起 (窗口出现触发, 只关 wetype 绝不动其它 App 分屏)
+Description: 禁用 TrollOpenJB 窗口滑动/点击手势 (独立开关)
 Maintainer: boss
 Author: 小弟
 Section: Tweaks

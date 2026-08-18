@@ -49,42 +49,6 @@
 			<key>PostNotification</key>
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>微信输入法（分屏）自动关闭</string>
-			<key>footerText</key>
-			<string>解决：开 TrollOpen 后，微信输入法点语音会跳分屏，原“回调关闭”1~2 秒太短、语音未初始化完就又重跳。本功能改为分屏出现后延迟约 3 秒（语音初始化完）再关闭。请先在 TrollOpen 设置里关掉“回调关闭”，否则双重关闭。关键：微信输入法必须后台运行才能保住语音初始化、下次不重跳，故两种关闭方式都只划后台、绝不杀进程。关闭方式：OFF=复用 TrollOpen 自身关闭（优先最小化保留进程）；ON=直接对微信输入法 App 调 suspend 划后台保留进程。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用微信输入法自动关闭</string>
-			<key>key</key>
-			<string>wxKeyboardAutoClose</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.boss.trollgesturekiller</string>
-			<key>PostNotification</key>
-			<string>com.boss.trollgesturekiller-updated</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>关闭方式：ON=直接划后台保留进程</string>
-			<key>key</key>
-			<string>wxCloseMode</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.boss.trollgesturekiller</string>
-			<key>PostNotification</key>
-			<string>com.boss.trollgesturekiller-updated</string>
-		</dict>
 	</array>
 	<key>title</key>
 	<string>TrollGestureKiller</string>
