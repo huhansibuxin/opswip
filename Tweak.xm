@@ -191,35 +191,76 @@ static void reloadSettings(void) {
         CFNotificationSuspensionBehaviorCoalesce);
     tgk_dbg(@"[TGK][long] ctor v1.0.43 loaded (longshot red-dot armed)");
 
-    // v1.0.43 诊断：延迟全类扫描，定位 SnapVision 真实 hook 目标类
-    // （Ghidra 对 Swift 二进制的交叉引用有误差，反编译结论不可信，改用运行时实测）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        SEL selOpen = NSSelectorFromString(@"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:");
-        SEL selCap  = NSSelectorFromString(@"captureScreenshot");
-        SEL selMin  = NSSelectorFromString(@"minimizeCurrentFloatingWindow");
-        int n = objc_getClassList(NULL, 0);
-        Class *classes = (Class *)malloc(sizeof(Class) * n);
-        objc_getClassList(classes, n);
-        tgk_dbg(@"[TGK][scan] begin full scan (%d classes)", n);
-        for (int i = 0; i < n; i++) {
-            Class c = classes[i];
-            const char *cn = class_getName(c);
-            if (!cn) continue;
-            BOOL hasOpen  = class_getInstanceMethod(c, selOpen) != NULL;
-            BOOL hasCap   = class_getInstanceMethod(c, selCap)  != NULL;
-            BOOL hasMin   = class_getInstanceMethod(c, selMin)  != NULL;
-            BOOL isSB    = strstr(cn, "SBMainWorkspace") || strstr(cn, "SBWorkspace") ||
-                           strstr(cn, "SpringBoard") || strstr(cn, "SBApplication");
-            BOOL isSnap  = strstr(cn, "SnapVision") || strstr(cn, "Screenshot") ||
-                           strstr(cn, "LongCapture") || strstr(cn, "ScreenshotProvider");
-            if (hasOpen || hasCap || hasMin || isSB || isSnap) {
-                tgk_dbg(@"[TGK][scan] cls=%s openURL=%d capture=%d min=%d", cn,
-                        hasOpen, hasCap, hasMin);
+    // v1.0.43 诊断：全类扫描定位 SnapVision 真实 hook 目标
+    // 防崩铁律：后台队列(不卡主线程) + 全程 @try + 只用只读 runtime API
+    // (class_getInstanceMethod 查方法表不发消息；class_copyMethodList 的 SEL 是
+    //  runtime 注册的合法 SEL，sel_getName 安全，绝不反引用野指针)
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @try {
+            SEL selOpen = NSSelectorFromString(@"applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:");
+            SEL selCap  = NSSelectorFromString(@"captureScreenshot");
+            SEL selDid  = NSSelectorFromString(@"applicationDidFinishLaunching:");
+            int n = objc_getClassList(NULL, 0);
+            Class *classes = (Class *)malloc(sizeof(Class) * n);
+            objc_getClassList(classes, n);
+            tgk_dbg(@"[TGK][scan] begin full scan (%d classes)", n);
+            // pass1: 全类找响应 openURL/capture 的类（hook 目标候选）
+            for (int i = 0; i < n; i++) {
+                Class c = classes[i];
+                if (!c) continue;
+                BOOL hasOpen = class_getInstanceMethod(c, selOpen) != NULL;
+                BOOL hasCap  = class_getInstanceMethod(c, selCap)  != NULL;
+                if (hasOpen || hasCap) {
+                    tgk_dbg(@"[TGK][scan] RESP cls=%s openURL=%d capture=%d didFinish=%d",
+                            class_getName(c), hasOpen, hasCap,
+                            class_getInstanceMethod(c, selDid) != NULL);
+                }
             }
+            // pass2: SB 核心类 + SnapVision 类，dump 相关方法名
+            for (int i = 0; i < n; i++) {
+                Class c = classes[i];
+                if (!c) continue;
+                const char *cn = class_getName(c);
+                if (!cn) continue;
+                BOOL isSB   = strstr(cn, "SBMainWorkspace") || strstr(cn, "SBWorkspace") ||
+                              strstr(cn, "SpringBoard") || strstr(cn, "SBApplication") ||
+                              strstr(cn, "ScreenshotProvider") || strstr(cn, "Screenshotter") ||
+                              strstr(cn, "SBRecordingIndicator");
+                BOOL isSnap = strstr(cn, "SnapVision") || strstr(cn, "Screenshot") ||
+                              strstr(cn, "LongCapture") || strstr(cn, "LongScreenshot") ||
+                              strstr(cn, "ScreenshotCanvas") || strstr(cn, "ScreenshotController");
+                if (!isSB && !isSnap) continue;
+                tgk_dbg(@"[TGK][scan] CLS %s", cn);
+                if (isSnap) {
+                    @try {
+                        unsigned mc = 0;
+                        Method *ms = class_copyMethodList(c, &mc);
+                        for (unsigned m = 0; m < mc; m++) {
+                            SEL s = method_getName(ms[m]);
+                            const char *mn = s ? sel_getName(s) : "";
+                            if (mn && (strstr(mn, "URL") || strstr(mn, "url") ||
+                                       strstr(mn, "capture") || strstr(mn, "screenshot") ||
+                                       strstr(mn, "Screenshot") || strstr(mn, "session") ||
+                                       strstr(mn, "Session") || strstr(mn, "long") ||
+                                       strstr(mn, "Long") || strstr(mn, "start") ||
+                                       strstr(mn, "Start") || strstr(mn, "stop") ||
+                                       strstr(mn, "Stop") || strstr(mn, "toggle") ||
+                                       strstr(mn, "begin") || strstr(mn, "finish") ||
+                                       strstr(mn, "present") || strstr(mn, "open"))) {
+                                tgk_dbg(@"[TGK][scan]   %s -[%s %s]", cn, cn, mn);
+                            }
+                        }
+                        if (ms) free(ms);
+                    } @catch (NSException *e) {
+                        tgk_dbg(@"[TGK][scan]   (methodlist exception %@)", e.name);
+                    }
+                }
+            }
+            free(classes);
+            tgk_dbg(@"[TGK][scan] end scan");
+        } @catch (NSException *e) {
+            tgk_dbg(@"[TGK][scan] scan exception: %@", e.name);
         }
-        free(classes);
-        tgk_dbg(@"[TGK][scan] end scan");
     });
 }
 
