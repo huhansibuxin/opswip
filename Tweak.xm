@@ -251,43 +251,12 @@ static BOOL tgk_isNoArgIdEncoding(const char *enc) {
     return (*p == '\0');                          // 无额外参数
 }
 
-// v1.0.55 运行时定位灵动岛 frame → 算出系统相机/麦克风指示点的精确位置。
-// 策略：遍历 UIApplication 所有 connectedScenes 的 windows（递归 subviews），
-// 找类名含 "DynamicIsland" 的视图 OR frame 符合"顶部居中、宽 100~300pt、
-// 高 30~60pt"的视图 → 这就是灵动岛。综合评分（类名 +2 / frame +1 / 中心精准 +1）
-// 选最优。找不到 fallback 到硬编码（v1.0.51 的 x=screenW/2+5, y=15）。
-// 优点：不依赖任何硬编码、自适应所有灵动岛机型、仿系统指示器位置。
-static UIView *tgk_findDynamicIslandView(void) {
-    CGFloat screenCenterX = UIScreen.mainScreen.bounds.size.width / 2.0;
-    __block UIView *best = nil;
-    __block CGFloat bestScore = -1;
-    void (^scan)(UIView *) = ^(UIView *v) {
-        if (!v) return;
-        const char *cn = class_getName(object_getClass(v));
-        BOOL nameMatch = cn && strstr(cn, "DynamicIsland") != NULL;
-        CGRect f = v.frame;
-        BOOL isIslandShape = (
-            f.origin.y < 20 &&
-            f.size.width > 80 && f.size.width < 350 &&
-            f.size.height > 25 && f.size.height < 60 &&
-            fabs((f.origin.x + f.size.width/2.0) - screenCenterX) < 20
-        );
-        if (nameMatch || isIslandShape) {
-            CGFloat score = (nameMatch ? 2.0 : 0.0) + (isIslandShape ? 1.0 : 0.0);
-            if (fabs((f.origin.x + f.size.width/2.0) - screenCenterX) < 5) score += 1.0;
-            if (score > bestScore) { bestScore = score; best = v; }
-        }
-        for (UIView *sub in v.subviews) scan(sub);
-    };
-    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-        if ([s isKindOfClass:[UIWindowScene class]]) {
-            for (UIWindow *w in ((UIWindowScene *)s).windows) scan(w);
-        }
-    }
-    for (UIWindow *w in UIApplication.sharedApplication.windows) scan(w);
-    return best;
-}
-
+// v1.0.56 位置：硬编码系统相机/麦克风指示点位置（灵动岛内右侧像素桥区域）。
+// v1.0.55 的 tgk_findDynamicIslandView 递归遍历 SB 整个视图树（几万视图、层级极深）
+// 导致安全模式（栈溢出/野指针风险）+ 每次开关 CPU 开销 —— 老板否掉，已删除。
+// 改回**固定坐标**：iPhone 15 Pro Max（430pt 屏）灵动岛居中(155~275)、指示点显示在
+// 内部右侧 → x=220, y=18。windowLevel 提到 Alert+1(2001)：v1.0.51 的 StatusBar+5
+// (1005) 可能仍被 SBDynamicIslandWindow 盖住（attached=1 但看不到），抬层级解决。
 static void tgk_setLongshotIndicator(BOOL on) {
     if (on) {
         // 窗口已存在但被 hidden → 复用并显示（长截图运行期间稳定复用同一窗口）
@@ -312,23 +281,15 @@ static void tgk_setLongshotIndicator(BOOL on) {
             }
             if (!scene) return;
             CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
-            CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
-            if (safeTop <= 1.0) safeTop = 49.0;
-            // v1.0.55 位置：运行时读灵动岛 frame → 算系统相机/麦克风指示点位置。
-            // x = 灵动岛右半部分中心（width*0.72 处），y = 灵动岛垂直中心。
-            // fallback：找不到灵动岛 → v1.0.51 硬编码（screenW/2+5, 15）。
-            CGFloat x, y;
-            UIView *island = tgk_findDynamicIslandView();
-            if (island) {
-                CGRect f = island.frame;
-                x = f.origin.x + f.size.width * 0.72;
-                y = f.origin.y + f.size.height / 2.0;
-            } else {
-                x = screenW/2.0 + 5.0;
-                y = 15.0;
-            }
+            // v1.0.56：硬编码系统指示点位置（灵动岛内右侧，iPhone 15 Pro Max 布局）。
+            // x=screenW/2+5(=220 灵动岛内部右侧像素桥)，y=18（灵动岛垂直中心附近）。
+            CGFloat x = screenW/2.0 + 5.0;
+            CGFloat y = 18.0;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
-            g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 5.0;
+            // v1.0.56 windowLevel 提到 Alert+1(=2001)：v1.0.51 用 StatusBar+5(1005)
+            // 被 SBDynamicIslandWindow 盖住（attached=1 但看不到），抬层级确保红点
+            // 显示在灵动岛窗口之上。
+            g_longshotDotWin.windowLevel = UIWindowLevelAlert + 1.0;
             g_longshotDotWin.backgroundColor = UIColor.clearColor;
             g_longshotDotWin.userInteractionEnabled = NO;
             g_longshotDotWin.frame = UIScreen.mainScreen.bounds;
