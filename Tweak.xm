@@ -198,7 +198,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.49 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.50 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -335,9 +335,13 @@ static void tgk_setLongshotIndicator(BOOL on) {
         CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
         CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
         if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
-        // 位置：动态岛中心偏右 ~18pt（仿相机绿点），垂直居中于状态栏
-        CGFloat x = screenW/2.0 + 18.0;
-        CGFloat y = safeTop/2.0 - 4.0;
+        // v1.0.50 位置：状态栏最左边（信号栏左侧边缘），**避开灵动岛物理挖孔黑区**。
+        // v1.0.49 attach 探针铁证：x=screenW/2+18(=233) 落在灵动岛挖孔上，
+        // attached=1 窗口正常但挖孔区无 OLED 像素 → 永远黑色看不见（从 v1.0.41 起
+        // 一直如此）。相机绿点之所以可见是它在挖孔右侧有像素区。老板拍板：
+        // "放在边框外边，信号栏左边一点点"。
+        CGFloat x = 12.0;
+        CGFloat y = safeTop/2.0 - 4.0;                                      // ~23 状态栏中部
         g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
         // v1.0.49：windowLevel 抬到状态栏 +3（v1.0.48 的 +1 可能被 SB 状态栏/灵动岛
         // 容器盖住；SB 进程窗口层级特殊，留足余量）
