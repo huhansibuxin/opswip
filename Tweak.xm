@@ -198,7 +198,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.48 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.49 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -315,29 +315,50 @@ static UIView  *g_longshotDotView = nil;
 static void tgk_setLongshotIndicator(BOOL on) {
     if (on) {
         if (g_longshotDotWin) { tgk_dbg(@"[TGK][long] dot: already shown"); return; }
+        // v1.0.49：scene 获取强化 —— 优先 keyWindow.windowScene，再取活跃前台 scene，
+        // 最后才 fallback 任意 UIWindowScene（v1.0.48 可能取到非活跃 scene 导致窗口未挂屏）
         UIWindowScene *scene = nil;
-        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
-            if ([s isKindOfClass:[UIWindowScene class]]) { scene = (UIWindowScene*)s; break; }
+        UIWindow *kw = UIApplication.sharedApplication.keyWindow;
+        if (kw && [kw.windowScene isKindOfClass:[UIWindowScene class]]) {
+            scene = (UIWindowScene *)kw.windowScene;
+        }
+        if (!scene) {
+            for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    UIWindowScene *ws = (UIWindowScene *)s;
+                    if (ws.activationState == UISceneActivationStateForegroundActive) { scene = ws; break; }
+                    if (!scene) scene = ws;   // 记第一个兜底
+                }
+            }
         }
         if (!scene) { tgk_dbg(@"[TGK][long] dot: no UIWindowScene"); return; }
-        CGFloat screenW = UIScreen.mainScreen.bounds.size.width;            // iPhone15,3 = 393
+        CGFloat screenW = UIScreen.mainScreen.bounds.size.width;
         CGFloat safeTop = UIApplication.sharedApplication.statusBarFrame.size.height;
         if (safeTop <= 1.0) safeTop = 49.0;                                 // 灵动岛机型 fallback
         // 位置：动态岛中心偏右 ~18pt（仿相机绿点），垂直居中于状态栏
-        CGFloat x = screenW/2.0 + 18.0;                                     // ~214.5
-        CGFloat y = safeTop/2.0 - 4.0;                                      // ~20.5
+        CGFloat x = screenW/2.0 + 18.0;
+        CGFloat y = safeTop/2.0 - 4.0;
         g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
-        g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 1.0;        // 比状态栏高
+        // v1.0.49：windowLevel 抬到状态栏 +3（v1.0.48 的 +1 可能被 SB 状态栏/灵动岛
+        // 容器盖住；SB 进程窗口层级特殊，留足余量）
+        g_longshotDotWin.windowLevel = UIWindowLevelStatusBar + 3.0;
         g_longshotDotWin.backgroundColor = UIColor.clearColor;
         g_longshotDotWin.userInteractionEnabled = NO;
+        g_longshotDotWin.frame = UIScreen.mainScreen.bounds;   // v1.0.49 显式全屏 frame
         g_longshotDotView = [[UIView alloc] initWithFrame:CGRectMake(x, y, 8, 8)];
         g_longshotDotView.backgroundColor = UIColor.systemRedColor;
         g_longshotDotView.layer.cornerRadius = 4.0;
         g_longshotDotView.layer.masksToBounds = YES;
         [g_longshotDotWin addSubview:g_longshotDotView];
         g_longshotDotWin.hidden = NO;
-        tgk_dbg(@"[TGK][long] dot: shown x=%.1f y=%.1f (screenW=%.1f safeTop=%.1f)",
-                x, y, screenW, safeTop);
+        // v1.0.49 attach 探针：window 是否真挂屏、层级多少
+        tgk_dbg(@"[TGK][long] dot: shown x=%.1f y=%.1f (screenW=%.1f safeTop=%.1f) "
+                "win.frame=%@ level=%.1f attached=%d super=%@",
+                x, y, screenW, safeTop,
+                NSStringFromCGRect(g_longshotDotWin.frame),
+                (double)g_longshotDotWin.windowLevel,
+                (g_longshotDotView.window != nil),
+                g_longshotDotView.superview ? NSStringFromClass([g_longshotDotView.superview class]) : @"(nil)");
     } else {
         if (!g_longshotDotWin) { tgk_dbg(@"[TGK][long] dot: already hidden"); return; }
         g_longshotDotWin.hidden = YES;
