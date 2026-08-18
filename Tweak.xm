@@ -280,13 +280,13 @@ static void tgk_setLongshotIndicator(BOOL on) {
                 }
             }
             if (!scene) return;
-            // v1.0.59 位置：**聚类分析修正真绿点坐标**。
-            // v1.0.57/58 的 find_color 质心扫描把相机 app 绿色 UI 误当绿点（x=298
-            // 是误判，越改越右）。本次用**连通块聚类**锁定真正系统绿点：
-            //   相机绿点(真) = x=234.5pt, y=29.4pt（灵动岛内 66% 偏右、垂直中心）
-            //   v1.0.57 红点 = x=292.5pt, y=18.7pt（太右 58pt、太靠上 10.7pt）
-            // 红点 view 8×8pt 中心对准绿点中心。
-            CGFloat centerX = 234.5;
+            // v1.0.60 位置：**灵动岛外部、与绿点同一水平线**。
+            // 老板实测 v1.0.59 (x=234.5, y=29.4) 红点与绿点重叠但**显示不出来**——
+            // 灵动岛（含像素桥）是系统合成器级黑色渲染层，第三方窗口（哪怕
+            // windowLevel 2001）无法穿透，只有系统自己的指示器能显示在岛内。
+            // → 红点放灵动岛**右侧外面**（v1.0.52 老板画圈 x=285 验证过可见），
+            //   y 与绿点同水平线（绿点 y=29.4）。视觉：红点与绿点并列同高。
+            CGFloat centerX = 285.0;
             CGFloat centerY = 29.4;
             g_longshotDotWin = [[UIWindow alloc] initWithWindowScene:scene];
             // v1.0.57 windowLevel=2001（Alert+1）：盖过灵动岛窗口，v1.0.51 的
