@@ -198,7 +198,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.47 loaded (capture-hook armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.48 loaded (capture-hook armed)");
 
     // v1.0.44：hook SnapVision.SpringBoardHook（v1.0.43 探针坐实的真实目标类：
     // openURL=1，是 SnapVision 注册的 SBMainWorkspace delegate；SBMainWorkspace
@@ -472,8 +472,25 @@ static void tgk_probeWorkspace(void) {
 //    5s 后自动灭。可接受；若老板嫌烦后续加"1s 内连续 2 次 capture 才亮"判定。
 // ====================================================================
 static BOOL g_capHooked = NO;
-static id (*g_capOrig)(id, SEL) = NULL;
+static id (*g_capOrigDefault)(id, SEL) = NULL;
+static id (*g_capOrigMain)(id, SEL) = NULL;
 static NSTimer *g_dotTimer = nil;
+
+// 判断是否"无参返回 id"签名。arm64 extended type encoding 是 @16@0:8
+// （ret=@ 对象, stack=16, self=@0, _cmd=:8），等效于标准 @@:。
+// v1.0.47 教训：写死 strcmp "@@:" 把 @16@0:8 误判 skip → hook 从未装上。
+static BOOL tgk_isNoArgIdEncoding(const char *enc) {
+    if (!enc) return NO;
+    if (strcmp(enc, "@@:") == 0) return YES;
+    if (enc[0] != '@') return NO;                 // 返回类型必须是对象
+    const char *p = enc + 1;
+    while (*p >= '0' && *p <= '9') p++;           // 跳过 stack size
+    if (*p != '@') return NO;                     // self
+    p++; while (*p >= '0' && *p <= '9') p++;      // self offset
+    if (*p != ':') return NO;                     // _cmd
+    p++; while (*p >= '0' && *p <= '9') p++;      // _cmd offset
+    return (*p == '\0');                          // 无额外参数
+}
 
 static void tgk_dotOffAfterDelay(void) {
     g_longshot_active = NO;
@@ -489,40 +506,64 @@ static void tgk_resetDotTimer(void) {
     [[NSRunLoop mainRunLoop] addTimer:g_dotTimer forMode:NSRunLoopCommonModes];
 }
 
-static id tgk_hookedCapture(id self, SEL _cmd) {
+// 每个 provider 独立 hook 函数（各自转发原 IMP，互不干扰）
+static id tgk_hookedCaptureDefault(id self, SEL _cmd) {
     @try {
-        tgk_dbg(@"[TGK][long] capture: hit %s", class_getName(object_getClass(self)));
+        tgk_dbg(@"[TGK][long] capture: hit _SBDefaultScreenshotProvider");
         g_longshot_active = YES;
         tgk_setLongshotIndicator(YES);
         tgk_resetDotTimer();
     } @catch (NSException *e) {}
-    if (g_capOrig) return g_capOrig(self, _cmd);
+    if (g_capOrigDefault) return g_capOrigDefault(self, _cmd);
+    return nil;
+}
+
+static id tgk_hookedCaptureMain(id self, SEL _cmd) {
+    @try {
+        tgk_dbg(@"[TGK][long] capture: hit _SBMainScreenScreenshotProvider");
+        g_longshot_active = YES;
+        tgk_setLongshotIndicator(YES);
+        tgk_resetDotTimer();
+    } @catch (NSException *e) {}
+    if (g_capOrigMain) return g_capOrigMain(self, _cmd);
     return nil;
 }
 
 static void tgk_armCaptureHooks(void) {
     if (g_capHooked) return;
+    BOOL ready = YES;
     @try {
-        NSArray *names = @[@"_SBDefaultScreenshotProvider",
-                           @"_SBMainScreenScreenshotProvider"];
-        SEL capSel = NSSelectorFromString(@"captureScreenshot");
-        for (NSString *cn in names) {
-            Class cls = objc_getClass(cn.UTF8String);
-            if (!cls) { tgk_dbg(@"[TGK][long] capture: %@ not loaded", cn); continue; }
-            Method m = class_getInstanceMethod(cls, capSel);
-            if (!m) { tgk_dbg(@"[TGK][long] capture: %@ no captureScreenshot", cn); continue; }
-            const char *enc = method_getTypeEncoding(m);
-            tgk_dbg(@"[TGK][long] capture: %@ encoding=%s", cn, enc ? enc : "(null)");
-            // 只 hook 无参返回 id 的签名（@@:），其他签名绝不 hook（签名不匹配会崩）
-            if (!enc || strcmp(enc, "@@:") != 0) {
-                tgk_dbg(@"[TGK][long] capture: %@ skip (non-@@: signature)", cn);
-                continue;
+        // ① _SBDefaultScreenshotProvider（SnapVision 二进制引用，最可能）
+        Class cls = objc_getClass("_SBDefaultScreenshotProvider");
+        if (!cls) { tgk_dbg(@"[TGK][long] capture: _SBDefault not loaded"); ready = NO; }
+        else {
+            Method m = class_getInstanceMethod(cls, NSSelectorFromString(@"captureScreenshot"));
+            const char *enc = m ? method_getTypeEncoding(m) : NULL;
+            tgk_dbg(@"[TGK][long] capture: _SBDefault encoding=%s", enc ? enc : "(none)");
+            if (m && tgk_isNoArgIdEncoding(enc)) {
+                MSHookMessageEx(cls, NSSelectorFromString(@"captureScreenshot"),
+                                (IMP)tgk_hookedCaptureDefault, (IMP *)&g_capOrigDefault);
+                tgk_dbg(@"[TGK][long] capture: HOOKED _SBDefaultScreenshotProvider captureScreenshot");
+            } else {
+                tgk_dbg(@"[TGK][long] capture: _SBDefault skip (non-noarg-id)");
             }
-            if (g_capOrig) { tgk_dbg(@"[TGK][long] capture: already hooked"); return; }
-            MSHookMessageEx(cls, capSel, (IMP)tgk_hookedCapture, (IMP *)&g_capOrig);
-            tgk_dbg(@"[TGK][long] capture: HOOKED %@ captureScreenshot", cn);
-            g_capHooked = YES;
         }
+        // ② _SBMainScreenScreenshotProvider（备用）
+        Class cls2 = objc_getClass("_SBMainScreenScreenshotProvider");
+        if (!cls2) { tgk_dbg(@"[TGK][long] capture: _SBMainScreen not loaded"); ready = NO; }
+        else {
+            Method m2 = class_getInstanceMethod(cls2, NSSelectorFromString(@"captureScreenshot"));
+            const char *enc2 = m2 ? method_getTypeEncoding(m2) : NULL;
+            tgk_dbg(@"[TGK][long] capture: _SBMainScreen encoding=%s", enc2 ? enc2 : "(none)");
+            if (m2 && tgk_isNoArgIdEncoding(enc2)) {
+                MSHookMessageEx(cls2, NSSelectorFromString(@"captureScreenshot"),
+                                (IMP)tgk_hookedCaptureMain, (IMP *)&g_capOrigMain);
+                tgk_dbg(@"[TGK][long] capture: HOOKED _SBMainScreenScreenshotProvider captureScreenshot");
+            } else {
+                tgk_dbg(@"[TGK][long] capture: _SBMainScreen skip (non-noarg-id)");
+            }
+        }
+        if (ready) g_capHooked = YES;
     } @catch (NSException *e) {
         tgk_dbg(@"[TGK][long] capture hook exc %@", e.name);
     }

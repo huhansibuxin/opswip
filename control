@@ -1,8 +1,8 @@
 Package: com.boss.trollgesturekiller
 Name: TrollGestureKiller
-Version: 1.0.47
+Version: 1.0.48
 Architecture: iphoneos-arm64
-Description: 禁用 TrollOpenJB 窗口滑动/点击手势 + 长截图红点(hook captureScreenshot, 5s自动灭)
+Description: 禁用 TrollOpenJB 窗口滑动/点击手势 + 长截图红点(修arm64签名@16@0:8解析,capture hook真正装上)
 Maintainer: boss
 Author: 小弟
 Section: Tweaks
