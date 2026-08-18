@@ -189,7 +189,7 @@ static void reloadSettings(void) {
         (CFNotificationCallback)reloadSettings,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
-    tgk_dbg(@"[TGK][long] ctor v1.0.40 loaded (longshot red-dot armed)");
+    tgk_dbg(@"[TGK][long] ctor v1.0.42 loaded (longshot red-dot armed)");
 }
 
 %hook UIView
@@ -205,21 +205,25 @@ static void reloadSettings(void) {
 %end
 
 // ====================================================================
-// v1.0.40 长截图红点提示（SnapVision 长截图插件配套）
+// v1.0.42 长截图红点提示（SnapVision 长截图插件配套）
 // ====================================================================
-// 需求：点 `prefs:root=long-screenshot` 开始长截图时，状态栏/灵动岛旁挂一个
-// 红色"录屏"指示点（持续显示、且长截图截不到它）；再点一次（停止长截图）红点消失。
+// 需求：点 `prefs:root=long-screenshot` 开始长截图时，灵动岛内偏右挂一个
+// 小红点（仿相机绿点位置，老板指定样式），再点一次（停止长截图）红点消失。
 //
-// 实现要点（全部设备实测/字符串坐实）：
-//  - 触发：SnapVision 注入 SpringBoard（Filter=com.apple.springboard），在 SB 进程
-//    的 URL 打开链上处理该 URL（其二进制引用 UIApplication / SBMainWorkspace /
-//    LSApplicationWorkspace 的 openURL 链）。TGK 在 SB 进程 hook 同一层
-//    （UIApplication openURL:options:completionHandler: + LSApplicationWorkspace
-//    openURL:withOptions:error:），过滤含 "long-screenshot" 的 URL，每次命中翻转开关。
-//  - 红点：SBRecordingIndicatorManager（录屏红点管理器，iOS16.6 上 Lynx/MooreBarX15
-//    已装插件实际调用过 setIndicatorVisible:，可用性坐实）。它是系统隐私指示器层，
-//    SnapVision 用 UIGraphicsImageRenderer 截全屏也截不到它（和相机绿点同理）。
-//  - 防御：单例/方法全部 respondsToSelector 保护，绝不崩。
+// 实现要点（全部 Ghidra 反编译 SnapVision arm64e 坐实，不再猜）：
+//  - SnapVision（Swift，_TtC10SnapVision15SpringBoardHook）hook 的是
+//    **SBMainWorkspace** 的
+//    `applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:`
+//    （Ghidra 交叉引用：SBMainWorkspace@0x42f48、完整 selector@FUN_000316e0），
+//    在 applicationDidFinishLaunching: 时注册；长截图用 _SBDefaultScreenshotProvider.captureScreenshot。
+//  - prefs:root=long-screenshot 由 SpringBoard 的 workspace 层分发（0x20d1c 有字符串
+//    比较分支），**不经过 UIApplication/LSApplicationWorkspace 的 openURL**——这就是
+//    v1.0.40/41 四个 openURL 钩子全部扑空的原因。
+//  - TGK 与 SnapVision hook 同一个类同一个方法 → URL 到达 100% 同步；过滤
+//    含 "long-screenshot" 的 URL，每次命中翻转开关。
+//  - 红点：自定义 UIWindow（8pt 系统红圆角，windowLevel=UIWindowLevelStatusBar+1，
+//    位置 screenW/2+18, statusBarH/2-4，仿相机绿点）。老板明确"截图截进去也没问题"，
+//    故用自定义 UIWindow 即可（比 SBRecordingIndicatorManager 的大红胶囊好看得多）。
 
 static BOOL g_longshot_active = NO;   // 当前"长截图进行中"（红点亮）
 
@@ -295,26 +299,24 @@ static void tgk_onLongshotURL(NSURL *url) {
     tgk_setLongshotIndicator(g_longshot_active);
 }
 
-%hook UIApplication
-- (void)openURL:(NSURL *)url
-        options:(NSDictionary<UIApplicationOpenURLOptionsKey, id> *)options
-completionHandler:(void (^)(BOOL success))completion {
-    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=UIApp-opt-cb"); tgk_onLongshotURL(url); }
+// v1.0.42 精确触发点（Ghidra 反编译 SnapVision 坐实）：
+// SnapVision hook 的是 SBMainWorkspace 的
+//   applicationOpenURL:withApplication:animating:activationSettings:origin:notifyLSOnFailure:withResult:
+// （URL 由 SpringBoard 的 workspace 层分发，不经过 UIApplication/LSApplicationWorkspace 的 openURL，
+//  这就是 v1.0.40/41 四个 openURL 钩子全部扑空的原因）。
+// TGK 与 SnapVision hook 同一个类同一个方法 → URL 到达 100% 同步。
+%hook SBMainWorkspace
+- (void)applicationOpenURL:(NSURL *)url
+           withApplication:(id)application
+                 animating:(BOOL)animating
+        activationSettings:(id)settings
+                    origin:(id)origin
+         notifyLSOnFailure:(BOOL)notify
+              withResult:(id)result {
+    if (tgk_isLongshotURL(url)) {
+        tgk_dbg(@"[TGK][long] hook=SBMainWorkspace-openURL");
+        tgk_onLongshotURL(url);
+    }
     %orig;
-}
-- (BOOL)openURL:(NSURL *)url {
-    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=UIApp-openURL"); tgk_onLongshotURL(url); }
-    return %orig;
-}
-%end
-
-%hook LSApplicationWorkspace
-- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options error:(NSError **)error {
-    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=LSAW-opt-err"); tgk_onLongshotURL(url); }
-    return %orig;
-}
-- (BOOL)openURL:(NSURL *)url withOptions:(NSDictionary *)options {
-    if (tgk_isLongshotURL(url)) { tgk_dbg(@"[TGK][long] hook=LSAW-opt"); tgk_onLongshotURL(url); }
-    return %orig;
 }
 %end
