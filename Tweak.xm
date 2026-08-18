@@ -6,7 +6,7 @@
 
 static void tgk_dbg(NSString *fmt, ...);   // v1.0.40 长截图调试日志（定义在文件末尾）
 // v1.0.44 hook SnapVision.SpringBoardHook 的前向声明（定义在文件末尾）
-static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id) = NULL;
+static void (*g_openURL_orig)(id, SEL, NSURL *, id, BOOL, id, id, BOOL, id);
 static void tgk_hookedOpenURL(id self, SEL _cmd, NSURL *url, id application,
                               BOOL animating, id settings, id origin,
                               BOOL notify, id result);
@@ -214,7 +214,7 @@ static void reloadSettings(void) {
                     return;
                 }
                 if (g_openURL_orig) { tgk_dbg(@"[TGK][long] already hooked"); return; }
-                MSHookMessageEx(cls, sel, (IMP)tgk_hookedOpenURL, (void **)&g_openURL_orig);
+                MSHookMessageEx(cls, sel, (IMP)tgk_hookedOpenURL, (IMP *)&g_openURL_orig);
                 tgk_dbg(@"[TGK][long] HOOKED SnapVision.SpringBoardHook applicationOpenURL");
             } @catch (NSException *e) {
                 tgk_dbg(@"[TGK][long] hook exception: %@", e.name);
