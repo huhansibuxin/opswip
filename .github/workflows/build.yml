@@ -8,16 +8,31 @@ on:
 jobs:
   build:
     runs-on: macos-14
+    strategy:
+      matrix:
+        variant: [rootless, roothide]
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos
+      - name: Setup Theos (rootless)
+        if: matrix.variant == 'rootless'
         run: |
-          git clone --recurse-submodules https://github.com/theos/theos.git $HOME/theos
-          find $HOME/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
-          echo "THEOS=$HOME/theos" >> $GITHUB_ENV
+          git clone --recurse-submodules https://github.com/theos/theos.git ${{ runner.temp }}/theos
+          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
+          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
           echo "THEOS_PACKAGE_SCHEME=rootless" >> $GITHUB_ENV
+
+      - name: Setup Theos (roothide)
+        if: matrix.variant == 'roothide'
+        run: |
+          # roothide 必须用 roothide 官方 fork 的 theos(普通 theos 不认 roothide scheme,
+          # scheme 模块在 fork 的 vendor/mod/roothide/ 下, CCCurrentModule 同款流程)。
+          git clone --recurse-submodules https://github.com/roothide/theos.git ${{ runner.temp }}/theos
+          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
+          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
+          echo "THEOS_PACKAGE_SCHEME=roothide" >> $GITHUB_ENV
 
       - name: Install dependencies
         env:
@@ -26,7 +41,7 @@ jobs:
 
       - name: Install SDK
         run: |
-          cd $HOME/theos/sdks
+          cd ${{ runner.temp }}/theos/sdks
           curl -fsSL --retry 5 --retry-delay 5 --connect-timeout 30 \
                https://github.com/theos/sdks/archive/refs/heads/master.zip -o master.zip
           unzip -q master.zip
@@ -38,9 +53,13 @@ jobs:
 
       - name: Re-sign and ensure TweakInject layout
         run: |
-          # theos 已按 INSTALL_PATH=/usr/lib/TweakInject 把 dylib+plist 装到 TweakInject。
-          # 这里只兜底：若某些 theos 版本仍装在默认目录, 复制到 TweakInject; 并 ldid -S 重签确保 ElleKit 加载。
-          # 用 guard 避免“源路径==目标路径”时 cp 报 identical 退出 1（9ff5666 构建因此失败的根因）。
+          # theos 已按 INSTALL_PATH=/usr/lib/TweakInject + scheme 前缀规则安装 dylib+plist：
+          #   rootless scheme → /var/jb/usr/lib/TweakInject（官方 theos 设 INSTALL_PREFIX=/var/jb）
+          #   roothide scheme → 真实路径 /usr/lib/TweakInject（fork 的 roothide 模块
+          #                     vendor/mod/roothide/package.mk 为空 = 不设 INSTALL_PREFIX，已核实）
+          # 兜底：若某些 theos 版本把文件装到别处，复制进 TweakInject；ldid -S 重签确保 ElleKit 加载。
+          # 关键：TweakInject 目录从 deb 实际内容推导，不硬编码 /var/jb 前缀（两变体通吃）。
+          # 用 != 比较+条件 cp 避免"源==目标"时 cp 报 identical 退出 1（9ff5666 构建失败根因）。
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
           WORK=/tmp/tgk_pkg
@@ -48,21 +67,40 @@ jobs:
           mkdir -p "$WORK/root"
           dpkg-deb -x "$DEB" "$WORK/root"
           dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
-          DEST="$WORK/root/var/jb/usr/lib/TweakInject"
-          mkdir -p "$DEST"
-          for f in TrollGestureKiller.dylib TrollGestureKiller.plist; do
-            src=$(find "$WORK/root" -name "$f" | head -1)
-            [ -z "$src" ] && { echo "!! missing $f"; exit 1; }
-            if [ "$src" != "$DEST/$f" ]; then cp -f "$src" "$DEST/$f"; echo "copied $f -> TweakInject"; else echo "$f already in TweakInject (no copy)"; fi
-          done
+          SRC_DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib' | head -1)
+          [ -z "$SRC_DYLIB" ] && { echo "!! missing TrollGestureKiller.dylib"; exit 1; }
+          SRC_PLIST=$(find "$WORK/root" -name 'TrollGestureKiller.plist' | head -1)
+          [ -z "$SRC_PLIST" ] && { echo "!! missing TrollGestureKiller.plist"; exit 1; }
+          DEST=$(dirname "$SRC_DYLIB")
+          case "$DEST" in
+            */usr/lib/TweakInject)
+              echo "dylib already in TweakInject: $DEST"
+              ;;
+            *)
+              # theos 装到了非 TweakInject 目录 → 挪进 TweakInject
+              DEST="$WORK/root/usr/lib/TweakInject"
+              mkdir -p "$DEST"
+              [ "$SRC_DYLIB" != "$DEST/TrollGestureKiller.dylib" ] && cp -f "$SRC_DYLIB" "$DEST/"
+              [ "$SRC_PLIST" != "$DEST/TrollGestureKiller.plist" ] && cp -f "$SRC_PLIST" "$DEST/"
+              echo "copied dylib+plist -> $DEST"
+              ;;
+          esac
           ldid -S "$DEST/TrollGestureKiller.dylib"
           echo "re-signed dylib"
           rm -f "$DEB"
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
 
-      - name: Upload deb
+      - name: Upload deb (rootless)
+        if: matrix.variant == 'rootless'
         uses: actions/upload-artifact@v4
         with:
-          name: TrollGestureKiller
+          name: TrollGestureKiller-rootless
+          path: packages/*.deb
+
+      - name: Upload deb (roothide)
+        if: matrix.variant == 'roothide'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TrollGestureKiller-roothide
           path: packages/*.deb

@@ -5,7 +5,12 @@ export ARCHS = arm64e
 TrollGestureKiller_INSTALL_PATH = /usr/lib/TweakInject
 INSTALL_TARGET_PROCESSES = SpringBoard
 export _THEOS_PLATFORM_DPKG_DEB_COMPRESSION = gzip
-export THEOS_PACKAGE_SCHEME = rootless
+# v1.0.65: 支持 CI 出 rootless/roothide 双变体。
+# ?= 尊重 CI 环境变量(roothide job 传 THEOS_PACKAGE_SCHEME=roothide)；
+# 普通赋值/export 会覆盖环境变量导致 roothide job 白跑(airpods-volume v1.9.88 同款坑)。
+# 本地无环境变量时仍默认 rootless。
+THEOS_PACKAGE_SCHEME ?= rootless
+export THEOS_PACKAGE_SCHEME
 
 include $(THEOS)/makefiles/common.mk
 
