@@ -198,9 +198,6 @@ static void reloadSettings(void) {
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
 
-    // 诊断：每次加载清空旧日志，避免老板拉日志时混入上一轮数据
-    [[NSFileManager defaultManager] removeItemAtPath:@"/var/mobile/Library/tgk_ra.log" error:nil];
-
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -386,7 +383,7 @@ static void tgk_installShrinkBridge(void) {
     }
     if (!g_impLegacy254) return;   // 没有动画入口就绝不 hook（否则缩小会变成没反应）
 
-    // 诊断：记录 TrollOpenJB 的加载基址，好把返回地址换算成静态偏移
+    // 记录 TrollOpenJB 的加载基址：把调用点返回地址换算成静态偏移（白名单判据）
     if (!g_dylibBase) {
         Dl_info di;
         if (dladdr((void *)g_impLegacy254, &di) && di.dli_fbase)
