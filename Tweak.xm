@@ -5,16 +5,18 @@
 #import <CoreFoundation/CoreFoundation.h>
 #include <unistd.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
 // v1.0.66 探针（定义在 %hook 块之后，此处前向声明供 %ctor / %hook 使用）
 static void tgk_probeLog(NSString *fmt, ...);
+static void tgk_probeReset(void);
 static void tgk_installCloseProbes(void);
-static NSString *const kProbeLogPath;     // tentative，实际定义在探针段
-static int  g_animLogCount;      // tentative definition，实际初值 0
-static NSTimeInterval g_lastInteractTs;   // 最近一次点击/手势/关闭动作时间戳
+static int  g_animLogCount = 0;            // 动画日志条数上限计数
+static NSTimeInterval g_lastInteractTs = 0; // 最近一次点击/手势/关闭动作时间戳
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
@@ -192,14 +194,7 @@ static void reloadSettings(void) {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
 
     // 探针：每次加载清空旧日志，写版本头（老板拉日志时不会混旧数据）
-    @try {
-        [[NSFileManager defaultManager] removeItemAtPath:kProbeLogPath error:nil];
-        tgk_probeLog(@"[boot] === TGK probe build, pid=%d ===", (int)getpid());
-        tgk_probeLog(@"[boot] floatingUseLegacyCloseAnimation=%d",
-                     (int)CFPreferencesGetAppBooleanValue(
-                         CFSTR("floatingUseLegacyCloseAnimation"),
-                         CFSTR("com.charlieleung.trollopenjbprefs"), NULL));
-    } @catch (NSException *e) {}
+    tgk_probeReset();
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -345,24 +340,37 @@ static void reloadSettings(void) {
 // 以便下一版把缩小按钮改走 TOJBMETHOD254（= 原版旧动画，非自造）。
 // 日志：/var/mobile/Library/tgk_debug.log（标签 [TGK][probe]）
 
-static NSString *const kProbeLogPath = @"/var/mobile/Library/tgk_debug.log";
+static NSString *tgk_probePath(void) {
+    return @"/var/mobile/Library/tgk_debug.log";
+}
 
 static void tgk_probeLog(NSString *fmt, ...) {
     @try {
         va_list ap; va_start(ap, fmt);
         NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
-        NSDateFormatter *df = [[NSDateFormatter alloc] init];
-        df.dateFormat = @"HH:mm:ss.SSS";
         NSString *line = [NSString stringWithFormat:@"%@ [TGK][probe] %@\n",
-                          [df stringFromDate:[NSDate date]], body];
+                          [NSDate date], body];
         NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSString *path = tgk_probePath();
         NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:kProbeLogPath]) {
-            [fm createFileAtPath:kProbeLogPath contents:nil attributes:nil];
+        if (![fm fileExistsAtPath:path]) {
+            [fm createFileAtPath:path contents:nil attributes:nil];
         }
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kProbeLogPath];
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
         if (fh) { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
+    } @catch (NSException *e) {}
+}
+
+// 每次加载清空旧日志并写版本头
+static void tgk_probeReset(void) {
+    @try {
+        [[NSFileManager defaultManager] removeItemAtPath:tgk_probePath() error:nil];
+        tgk_probeLog(@"[boot] === TGK v1.0.66 probe, pid=%d ===", (int)getpid());
+        tgk_probeLog(@"[boot] floatingUseLegacyCloseAnimation=%d",
+                     (int)CFPreferencesGetAppBooleanValue(
+                         CFSTR("floatingUseLegacyCloseAnimation"),
+                         CFSTR("com.charlieleung.trollopenjbprefs"), NULL));
     } @catch (NSException *e) {}
 }
 
@@ -516,7 +524,7 @@ static void tgk_installCloseProbes(void) {
             tgk_probeLog(@"[scan] -[%s %s] argc=%d safe=%d enc=%s",
                          cn, kProbeSels[s], argc, safe, enc ? enc : "?");
             if (g_hCount >= TGK_MAX_HOOKS) continue;
-            NSValue *key = [NSValue valueWithPointer:imp];
+            NSValue *key = [NSValue valueWithPointer:(const void *)imp];
             if ([doneImps containsObject:key]) continue;
             [doneImps addObject:key];
 
@@ -543,7 +551,6 @@ static void tgk_installCloseProbes(void) {
     tgk_probeLog(@"[scan] pass done: found=%d hooked=%d", found, g_hCount);
 }
 
-static int g_animLogCount = 0;
 // ====================================================================
 // 长截图红点提示（Snap Vision 长截图插件配套）
 // ====================================================================
