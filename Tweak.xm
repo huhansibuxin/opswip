@@ -3,7 +3,6 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <CoreFoundation/CoreFoundation.h>
-#include <unistd.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,10 +10,8 @@
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
-// v1.0.68：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
-static void tgk_probeLog(NSString *fmt, ...);
+// v1.0.70：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
 static void tgk_installShrinkBridge(void);
-static BOOL g_logOn = NO;   // 日志总开关：%ctor 里按 /var/mobile/Library/tgk_debug_on 是否存在决定
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
@@ -54,6 +51,8 @@ static BOOL g_disableTap  = NO;
 // 缓存开关值：只在 reloadSettings（启动 + 设置变更通知）时刷新，
 // 点击路径上零 CFPreferences 查询 → 零 XPC/零主线程开销。
 static BOOL g_legacyShrink = YES;
+// 长截图红点开关缓存：长截图期间每张图都会走到，查 CFPreferences 就是每张一次 XPC
+static BOOL g_snapVision = YES;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -191,14 +190,12 @@ static void reloadSettings(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
+    g_snapVision   = tgk_bool(kSnapVisionKey,  YES);    // 长截图红点开关（缓存）
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-
-    // 日志默认关闭：只有设备上 touch /var/mobile/Library/tgk_debug_on 才写
-    g_logOn = (access("/var/mobile/Library/tgk_debug_on", F_OK) == 0);
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -281,25 +278,6 @@ static BOOL   g_inLegacy     = NO;     // 正在跑 legacy 路径：内部回调
 static IMP    g_impKeepAlive = NULL;   // isClosingWithKeepAliveAnimation
 static SEL    g_selKeepAlive = NULL;
 
-// 诊断日志：g_logOn 关闭时每个调用只多一次 BOOL 判断，零写盘零格式化。
-static void tgk_probeLog(NSString *fmt, ...) {
-    if (!g_logOn) return;    // 关闭时只多一次 BOOL 判断
-    @try {
-        va_list ap; va_start(ap, fmt);
-        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-        va_end(ap);
-        NSString *line = [NSString stringWithFormat:@"%@ [TGK] %@\n", [NSDate date], body];
-        NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSString *path = @"/var/mobile/Library/tgk_debug.log";
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) {
-            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-            fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        }
-        if (fh) { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
-    } @catch (NSException *e) {}
-}
-
 // 三个条件全满足才改道；否则一律转发原实现（行为与官方完全一致）
 static inline BOOL tgk_bridgeReady(void) {
     return (g_impLegacy254 && g_selLegacy254 && g_legacyShrink);
@@ -315,24 +293,19 @@ static inline BOOL tgk_isKeepAliveClose(id self) {
 // 改道：走原版 TOJBMETHOD254
 static void tgk_callLegacy(id self) {
     g_inLegacy = YES;
-    if (g_logOn) tgk_probeLog(@"[bridge] SHRINK -> TOJBMETHOD254");
     @try {
         ((void (*)(id, SEL))g_impLegacy254)(self, g_selLegacy254);
-    } @catch (NSException *e) {
-        if (g_logOn) tgk_probeLog(@"[bridge] legacy threw: %@", e);
-    }
+    } @catch (NSException *e) {}   // TrollOpen 内部异常不外泄，避免影响 SpringBoard
     g_inLegacy = NO;
 }
 
 // 缩小按钮入口
 static void tgk_hkNoAnim(id self, SEL _cmd) {
     if (g_inLegacy) return;              // legacy 路径内部回调：吞掉，避免重复关闭打断动画
-    if (tgk_bridgeReady()) {
-        if (!tgk_isKeepAliveClose(self)) {
-            tgk_callLegacy(self);
-            return;
-        }
-        if (g_logOn) tgk_probeLog(@"[bridge] keep-alive close -> orig (no animation)");
+    // 保活关闭（微信输入法等）必须走原实现：只关窗口、保留进程
+    if (tgk_bridgeReady() && !tgk_isKeepAliveClose(self)) {
+        tgk_callLegacy(self);
+        return;
     }
     if (g_impNoAnim) ((void (*)(id, SEL))g_impNoAnim)(self, _cmd);
 }
@@ -411,17 +384,14 @@ static void tgk_installShrinkBridge(void) {
         Method m = class_getInstanceMethod(g_floatCls, sNo);
         if (m && method_getNumberOfArguments(m) == 2) {
             MSHookMessageEx(g_floatCls, sNo, (IMP)tgk_hkNoAnim, (IMP *)&g_impNoAnim);
-            if (g_logOn) tgk_probeLog(@"[bridge] hooked NoAnim");
         }
     }
     if (!g_impSkipAnim) {
         Method m = class_getInstanceMethod(g_floatCls, sSkip);
         if (m && method_getNumberOfArguments(m) == 3) {
             MSHookMessageEx(g_floatCls, sSkip, (IMP)tgk_hkSkipAnim, (IMP *)&g_impSkipAnim);
-            if (g_logOn) tgk_probeLog(@"[bridge] hooked SkipAnim");
         }
     }
-    if (g_logOn) tgk_probeLog(@"[bridge] installed cls=%s", class_getName(g_floatCls));
 }
 
 // ====================================================================
@@ -433,7 +403,6 @@ static void tgk_installShrinkBridge(void) {
 // 停止后 2s 内无新 capture → 自动灭。系统普通截屏（双击侧键）也会亮一次 2s。
 // 设置 snapVisionIndicator=NO 可关闭（默认开）。
 
-static BOOL g_longshot_active = NO;
 static UIWindow *g_longshotDotWin = nil;
 static UIView  *g_longshotDotView = nil;
 static NSTimer *g_dotTimer = nil;
@@ -533,40 +502,38 @@ static void tgk_setLongshotIndicator(BOOL on) {
 }
 
 static void tgk_dotOff(void) {
-    g_longshot_active = NO;
     tgk_setLongshotIndicator(NO);
 }
 
+// 长截图期间 capture 每几百 ms 一次：只把已有 timer 的 fireDate 往后推，
+// 不再每次 invalidate + alloc + addTimer（v1.0.70 优化）。
 static void tgk_resetDotTimer(void) {
-    [g_dotTimer invalidate];
-    // 长截图进行中 capture 每几百 ms 一次，2s timer 永远被重置 → 红点持续；
-    // 停止后最后一次 capture + 2s 内必灭。
-    g_dotTimer = [NSTimer scheduledTimerWithTimeInterval:2.0 repeats:NO block:^(NSTimer *t) {
+    if (g_dotTimer && g_dotTimer.isValid) {
+        g_dotTimer.fireDate = [NSDate dateWithTimeIntervalSinceNow:2.0];
+        return;
+    }
+    g_dotTimer = [NSTimer timerWithTimeInterval:2.0 repeats:NO block:^(NSTimer *t) {
+        g_dotTimer = nil;
         tgk_dotOff();
     }];
     [[NSRunLoop mainRunLoop] addTimer:g_dotTimer forMode:NSRunLoopCommonModes];
 }
 
+// 两个 provider 的 captureScreenshot 共用（内容完全一样，只是原实现指针不同）
+static void tgk_onCapture(void) {
+    if (!g_snapVision) return;      // 缓存值：零 XPC
+    tgk_setLongshotIndicator(YES);
+    tgk_resetDotTimer();
+}
+
 static id tgk_hookedCaptureDefault(id self, SEL _cmd) {
-    @try {
-        if (tgk_bool(kSnapVisionKey, YES)) {
-            g_longshot_active = YES;
-            tgk_setLongshotIndicator(YES);
-            tgk_resetDotTimer();
-        }
-    } @catch (NSException *e) {}
+    @try { tgk_onCapture(); } @catch (NSException *e) {}
     if (g_capOrigDefault) return g_capOrigDefault(self, _cmd);
     return nil;
 }
 
 static id tgk_hookedCaptureMain(id self, SEL _cmd) {
-    @try {
-        if (tgk_bool(kSnapVisionKey, YES)) {
-            g_longshot_active = YES;
-            tgk_setLongshotIndicator(YES);
-            tgk_resetDotTimer();
-        }
-    } @catch (NSException *e) {}
+    @try { tgk_onCapture(); } @catch (NSException *e) {}
     if (g_capOrigMain) return g_capOrigMain(self, _cmd);
     return nil;
 }
