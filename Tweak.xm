@@ -270,38 +270,19 @@ static void reloadSettings(void) {
 // 所以加保活守卫：isClosingWithKeepAliveAnimation == YES 一律走原实现（无动画但不清理后台）。
 
 // ====================================================================
-// v1.0.71 临时诊断：调用点返回地址探针
-// 目的：把「缩小按钮」与「回调/自动关闭」在二进制里的调用点彻底分开。
-// 静态已确认 closeWindowWithoutTerminatingProcessWithoutAnimation 有 6 个调用点
-// （0x4170 / 0x88a6c / 0x8914c / 0x894f8 / 0x8aca0 / 0x8f2d0），
-// 但都属于"遍历窗口批量关闭"的同构代码，分不出触发源。运行时拿返回地址最准。
-// 开销：仅在关闭发生时写一行日志（低频），平时零成本。
+// v1.0.71 临时诊断：调用点返回地址探针（已随 v1.0.72 定案删除）
+// v1.0.72 定案（老板实测 + 探针坐实）：
+//   4 次缩小 → 4 条 ra0=+0x4210（唯一调用点）
+//   4 次回调关闭 → 0 条日志 ⇒ 回调关闭根本不经过 WithoutAnimation 这条入口，
+//   它走的是 SkippingAnimationAndBackgroundUpdate:（v1.0.67 那个"保险"改道把它也拽进来了），
+//   被改道到 TOJBMETHOD254（完整关闭语义）→ 从"把主体移到后台"变成"把主体进程清掉"。
+//   所以：① 只对 ra0==+0x4210 这一个调用点改道；② Skipping 那条彻底不 hook、原生透传。
 // ====================================================================
 static uintptr_t g_dylibBase = 0;
-static int g_raLogCount = 0;
-
-static void tgk_raLog(NSString *fmt, ...) {
-    @try {
-        va_list ap; va_start(ap, fmt);
-        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
-        va_end(ap);
-        NSString *path = @"/var/mobile/Library/tgk_ra.log";
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) {
-            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
-            fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        }
-        if (fh) {
-            [fh seekToEndOfFile];
-            [fh writeData:[[body stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
-            [fh closeFile];
-        }
-    } @catch (NSException *e) {}
-}
+#define TGK_SHRINK_CALLSITE  0x4210UL   // 缩小按钮调用点（相对 TrollOpenJB 基址，实测 4/4 稳定）
 
 static Class  g_floatCls     = Nil;    // TOJBClass012（浮窗控制器）
 static IMP    g_impNoAnim    = NULL;   // closeWindowWithoutTerminatingProcessWithoutAnimation
-static IMP    g_impSkipAnim  = NULL;   // closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:
 static IMP    g_impLegacy254 = NULL;   // TOJBMETHOD254 = 原版旧动画入口
 static SEL    g_selLegacy254 = NULL;
 static BOOL   g_inLegacy     = NO;     // 正在跑 legacy 路径：内部回调直接吞，别重复关
@@ -333,34 +314,19 @@ static void tgk_callLegacy(id self) {
     g_inLegacy = NO;
 }
 
-// 缩小按钮入口
+// 缩小按钮入口（v1.0.72：按调用点白名单改道，其余一律原生透传）
 static void __attribute__((noinline)) tgk_hkNoAnim(id self, SEL _cmd) {
-    void *ra0 = __builtin_return_address(0);
-    if (g_raLogCount < 400) {
-        g_raLogCount++;
-        BOOL ka = tgk_isKeepAliveClose(self);
-        tgk_raLog(@"[ra] ra0=+0x%lx ka=%d inLegacy=%d ready=%d sw=%d",
-                  (unsigned long)((uintptr_t)ra0 - g_dylibBase),
-                  (int)ka, (int)g_inLegacy, (int)tgk_bridgeReady(), (int)g_legacyShrink);
-    }
-    if (g_inLegacy) return;              // legacy 路径内部回调：吞掉，避免重复关闭打断动画
-    // 保活关闭（微信输入法等）必须走原实现：只关窗口、保留进程
-    if (tgk_bridgeReady() && !tgk_isKeepAliveClose(self)) {
-        tgk_callLegacy(self);
-        return;
+    if (g_inLegacy) return;   // legacy 路径内部回调：吞掉，避免重复关闭打断动画
+    if (tgk_bridgeReady()) {
+        uintptr_t ra0 = (uintptr_t)__builtin_return_address(0);
+        // 只有「缩小」那一个调用点才改道；回调关闭 / 批量关闭 / 其它内部调用全部原生
+        if (g_dylibBase && (ra0 - g_dylibBase) == TGK_SHRINK_CALLSITE &&
+            !tgk_isKeepAliveClose(self)) {
+            tgk_callLegacy(self);
+            return;
+        }
     }
     if (g_impNoAnim) ((void (*)(id, SEL))g_impNoAnim)(self, _cmd);
-}
-
-// 同族收尾。实测缩小按钮不直接调它（是 NoAnim 执行链内部收尾），
-// 这里留一道保险：若别的路径直接调它，同样改道，避免「有的有动画有的没有」。
-static void tgk_hkSkipAnim(id self, SEL _cmd, BOOL skip) {
-    if (g_inLegacy) return;
-    if (tgk_bridgeReady() && !tgk_isKeepAliveClose(self)) {
-        tgk_callLegacy(self);
-        return;
-    }
-    if (g_impSkipAnim) ((void (*)(id, SEL, BOOL))g_impSkipAnim)(self, _cmd, skip);
 }
 
 // 定位浮窗类：命中硬编码 TOJBClass012 直接返回，找不到才扫 TOJB* 前缀兜底
@@ -395,13 +361,12 @@ static Class tgk_locateFloatingClass(void) {
 }
 
 static void tgk_installShrinkBridge(void) {
-    if (g_impNoAnim && g_impSkipAnim && g_impLegacy254 && g_impKeepAlive) return;   // 已装好
+    if (g_impNoAnim && g_impLegacy254 && g_impKeepAlive) return;   // 已装好
 
     if (!g_floatCls) g_floatCls = tgk_locateFloatingClass();
     if (!g_floatCls) return;   // TrollOpen 还没加载完，等下一次重试
 
     SEL sNo   = sel_registerName("closeWindowWithoutTerminatingProcessWithoutAnimation");
-    SEL sSkip = sel_registerName("closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:");
     SEL sLeg  = sel_registerName("TOJBMETHOD254");
     SEL sKeep = sel_registerName("isClosingWithKeepAliveAnimation");
     g_selLegacy254 = sLeg;
@@ -429,16 +394,12 @@ static void tgk_installShrinkBridge(void) {
     }
 
     // 签名用 method_getNumberOfArguments 校验，参数错传会崩
+    // v1.0.72：SkippingAnimationAndBackgroundUpdate: 不再 hook —— 那是回调关闭（微信输入法
+    // 语音键调起主体、跳转其它 App、微信登录等）真正走的入口，必须 100% 原生透传。
     if (!g_impNoAnim) {
         Method m = class_getInstanceMethod(g_floatCls, sNo);
         if (m && method_getNumberOfArguments(m) == 2) {
             MSHookMessageEx(g_floatCls, sNo, (IMP)tgk_hkNoAnim, (IMP *)&g_impNoAnim);
-        }
-    }
-    if (!g_impSkipAnim) {
-        Method m = class_getInstanceMethod(g_floatCls, sSkip);
-        if (m && method_getNumberOfArguments(m) == 3) {
-            MSHookMessageEx(g_floatCls, sSkip, (IMP)tgk_hkSkipAnim, (IMP *)&g_impSkipAnim);
         }
     }
 }
