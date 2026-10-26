@@ -53,6 +53,28 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>TrollOpen 缩小动画</string>
+			<key>footerText</key>
+			<string>TrollOpen 2.0.x 点浮窗上的「缩小」按钮会瞬间消失（无动画）。开启本开关后，缩小按钮改走同版本里仍然保留的旧版动画路径（上移 + 挤压缩进灵动岛），效果与 1.5.x 一致、与点浮窗四周关闭的动画相同。本功能不改变缩小结果，只改动画表现；关闭后恢复官方 2.0.x 的瞬消行为。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>缩小使用旧版动画</string>
+			<key>key</key>
+			<string>floatingLegacyShrinkAnimation</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>Snap Vision 长截图指示器</string>
 			<key>footerText</key>
 			<string>长截图插件（Snap Vision）进行长截图时，在状态栏信号栏前显示红色指示点（仿系统指示点位置），长截图停止后约 2 秒自动消失。默认开启；关闭后不显示指示点。</string>
