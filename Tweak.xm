@@ -6,6 +6,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <dlfcn.h>
 
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
@@ -197,6 +198,9 @@ static void reloadSettings(void) {
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
 
+    // 诊断：每次加载清空旧日志，避免老板拉日志时混入上一轮数据
+    [[NSFileManager defaultManager] removeItemAtPath:@"/var/mobile/Library/tgk_ra.log" error:nil];
+
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
@@ -265,6 +269,36 @@ static void reloadSettings(void) {
 // 原生关闭从未执行，上层只能走保活超时清理 → 进程被回收 → 再次唤起 = "又跳一次"。
 // 所以加保活守卫：isClosingWithKeepAliveAnimation == YES 一律走原实现（无动画但不清理后台）。
 
+// ====================================================================
+// v1.0.71 临时诊断：调用点返回地址探针
+// 目的：把「缩小按钮」与「回调/自动关闭」在二进制里的调用点彻底分开。
+// 静态已确认 closeWindowWithoutTerminatingProcessWithoutAnimation 有 6 个调用点
+// （0x4170 / 0x88a6c / 0x8914c / 0x894f8 / 0x8aca0 / 0x8f2d0），
+// 但都属于"遍历窗口批量关闭"的同构代码，分不出触发源。运行时拿返回地址最准。
+// 开销：仅在关闭发生时写一行日志（低频），平时零成本。
+// ====================================================================
+static uintptr_t g_dylibBase = 0;
+static int g_raLogCount = 0;
+
+static void tgk_raLog(NSString *fmt, ...) {
+    @try {
+        va_list ap; va_start(ap, fmt);
+        NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
+        va_end(ap);
+        NSString *path = @"/var/mobile/Library/tgk_ra.log";
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+            fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        }
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:[[body stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+            [fh closeFile];
+        }
+    } @catch (NSException *e) {}
+}
+
 static Class  g_floatCls     = Nil;    // TOJBClass012（浮窗控制器）
 static IMP    g_impNoAnim    = NULL;   // closeWindowWithoutTerminatingProcessWithoutAnimation
 static IMP    g_impSkipAnim  = NULL;   // closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:
@@ -300,7 +334,15 @@ static void tgk_callLegacy(id self) {
 }
 
 // 缩小按钮入口
-static void tgk_hkNoAnim(id self, SEL _cmd) {
+static void __attribute__((noinline)) tgk_hkNoAnim(id self, SEL _cmd) {
+    void *ra0 = __builtin_return_address(0);
+    if (g_raLogCount < 400) {
+        g_raLogCount++;
+        BOOL ka = tgk_isKeepAliveClose(self);
+        tgk_raLog(@"[ra] ra0=+0x%lx ka=%d inLegacy=%d ready=%d sw=%d",
+                  (unsigned long)((uintptr_t)ra0 - g_dylibBase),
+                  (int)ka, (int)g_inLegacy, (int)tgk_bridgeReady(), (int)g_legacyShrink);
+    }
     if (g_inLegacy) return;              // legacy 路径内部回调：吞掉，避免重复关闭打断动画
     // 保活关闭（微信输入法等）必须走原实现：只关窗口、保留进程
     if (tgk_bridgeReady() && !tgk_isKeepAliveClose(self)) {
@@ -378,6 +420,13 @@ static void tgk_installShrinkBridge(void) {
         if (m) g_impLegacy254 = method_getImplementation(m);
     }
     if (!g_impLegacy254) return;   // 没有动画入口就绝不 hook（否则缩小会变成没反应）
+
+    // 诊断：记录 TrollOpenJB 的加载基址，好把返回地址换算成静态偏移
+    if (!g_dylibBase) {
+        Dl_info di;
+        if (dladdr((void *)g_impLegacy254, &di) && di.dli_fbase)
+            g_dylibBase = (uintptr_t)di.dli_fbase;
+    }
 
     // 签名用 method_getNumberOfArguments 校验，参数错传会崩
     if (!g_impNoAnim) {
