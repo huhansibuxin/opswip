@@ -11,10 +11,10 @@
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
-// v1.0.67：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
+// v1.0.68：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
 static void tgk_probeLog(NSString *fmt, ...);
-static void tgk_probeReset(void);
 static void tgk_installShrinkBridge(void);
+static BOOL g_logOn = NO;   // 日志总开关：%ctor 里按 /var/mobile/Library/tgk_debug_on 是否存在决定
 
 /*
  * TrollGestureKiller — 只禁 TrollOpenJB 浮窗的「移动/拖动」与「背景点按」，放行区域截图。
@@ -45,10 +45,15 @@ static NSString *const kDragKey  = @"disableFloatingSwipe"; // 禁用窗口拖�
 static NSString *const kTapKey   = @"disableFloatingTap";   // 禁用窗口点按
 // v1.0.52：Snap Vision 长截图指示器开关（默认开；与 Preferences.plist 一致）
 static NSString *const kSnapVisionKey = @"snapVisionIndicator";
+// v1.0.68：缩小按钮走旧版动画开关（默认开）
+static NSString *const kLegacyShrinkKey = @"floatingLegacyShrinkAnimation";
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disableDrag = NO;
 static BOOL g_disableTap  = NO;
+// 缓存开关值：只在 reloadSettings（启动 + 设置变更通知）时刷新，
+// 点击路径上零 CFPreferences 查询 → 零 XPC/零主线程开销。
+static BOOL g_legacyShrink = YES;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -185,14 +190,15 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
 static void reloadSettings(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
+    g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
 
-    // 探针：每次加载清空旧日志，写版本头（老板拉日志时不会混旧数据）
-    tgk_probeReset();
+    // 日志默认关闭：只有设备上 touch /var/mobile/Library/tgk_debug_on 才写
+    g_logOn = (access("/var/mobile/Library/tgk_debug_on", F_OK) == 0);
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -218,12 +224,14 @@ static void reloadSettings(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_armCaptureHooks(); });
 
-        // v1.0.67 缩小按钮 → 旧版灵动岛动画：等 TrollOpenJB.dylib 类注册完再挂
-        // （1s/2.5s/6s/10s 多次重试，覆盖 TrollOpen 晚于 TGK 加载的场景）
-        for (double d = 1.0; d <= 10.0; d += 1.5) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(d * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
-        }
+        // 缩小按钮 → 旧版灵动岛动画：等 TrollOpenJB.dylib 类注册完再挂。
+        // 装好即 return（后续几次只是空转判断），覆盖 TrollOpen 晚于 TGK 加载的场景。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
     });
 }
 
@@ -240,134 +248,83 @@ static void reloadSettings(void) {
 %end
 
 // ====================================================================
-// v1.0.67 缩小按钮 → 原版「上移缩进灵动岛」旧动画
+// v1.0.68 缩小按钮 → 原版「上移缩进灵动岛」旧动画（生产版，点击路径零开销）
 // ====================================================================
-// 运行时取证（v1.0.66 探针，2026-10-26，老板实机点测）：
-//   点【缩小按钮】  → -[TOJBClass012 closeWindowWithoutTerminatingProcessWithoutAnimation]
-//                   + -[TOJBClass012 closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:]
-//                     （两个成对出现 = 无动画瞬消）
-//   点【浮窗四周】  → UITapGestureRecognizer(target=TOJBClass012) → -[TOJBClass012 TOJBMETHOD254]
-//                     ↑ 这条就是 1.5.x 那套「上移 + 挤压缩进灵动岛」动画的入口
-// 静态逆向佐证：TOJBMETHOD254 实现 @0xb70d4，其 bl @0xb73e0 进入 C 函数 0xa1f7c，
-//   该函数 @0xa2038 读 floatingUseLegacyCloseAnimation=1 → bl 0xa24ec 走 legacy 动画。
-// 做法（非自造动画）：把缩小按钮的两个「无动画关闭」改道到 TOJBMETHOD254。
+// 实机坐实（v1.0.66 探针 + v1.0.67 生产版实测，2026-10-26）：
+//   缩小按钮唯一入口 = -[TOJBClass012 closeWindowWithoutTerminatingProcessWithoutAnimation]
+//     v1.0.67 实测 13 次点击 = 13 次命中、0 次 swallow
+//     → 紧跟着的 SkippingAnimationAndBackgroundUpdate: 是它执行链内部的收尾，
+//       改道后原实现不跑，收尾自然不再发生（不是独立入口）。
+//   点四周 = UITapGestureRecognizer(target=TOJBClass012) → -[TOJBClass012 TOJBMETHOD254]
+//     = 旧版「上移 + 挤压缩进灵动岛」动画（读 floatingUseLegacyCloseAnimation=1 → 0xa24ec）。
+// 做法：缩小按钮改道到 TOJBMETHOD254（原版动画，不自造曲线）。
+// 性能：点击路径只有「3 个指针判空 + 1 个开关缓存判断」，无 IO / 无 KVC / 无遍历 / 无 XPC。
 
-static NSString *tgk_probePath(void) {
-    return @"/var/mobile/Library/tgk_debug.log";
-}
+static Class  g_floatCls     = Nil;    // TOJBClass012（浮窗控制器）
+static IMP    g_impNoAnim    = NULL;   // closeWindowWithoutTerminatingProcessWithoutAnimation
+static IMP    g_impSkipAnim  = NULL;   // closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:
+static IMP    g_impLegacy254 = NULL;   // TOJBMETHOD254 = 原版旧动画入口
+static SEL    g_selLegacy254 = NULL;
+static BOOL   g_inLegacy     = NO;     // 正在跑 legacy 路径：内部回调直接吞，别重复关
 
+// 诊断日志：g_logOn 关闭时每个调用只多一次 BOOL 判断，零写盘零格式化。
 static void tgk_probeLog(NSString *fmt, ...) {
+    if (!g_logOn) return;    // 关闭时只多一次 BOOL 判断
     @try {
         va_list ap; va_start(ap, fmt);
         NSString *body = [[NSString alloc] initWithFormat:fmt arguments:ap];
         va_end(ap);
         NSString *line = [NSString stringWithFormat:@"%@ [TGK] %@\n", [NSDate date], body];
         NSData *d = [line dataUsingEncoding:NSUTF8StringEncoding];
-        NSString *path = tgk_probePath();
-        NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:path]) {
-            [fm createFileAtPath:path contents:nil attributes:nil];
-        }
+        NSString *path = @"/var/mobile/Library/tgk_debug.log";
         NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) {
+            [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+            fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        }
         if (fh) { [fh seekToEndOfFile]; [fh writeData:d]; [fh closeFile]; }
     } @catch (NSException *e) {}
 }
 
-// 每次加载清空旧日志并写版本头（更新版本时清掉老日志，避免干扰）
-static void tgk_probeReset(void) {
-    @try {
-        [[NSFileManager defaultManager] removeItemAtPath:tgk_probePath() error:nil];
-        tgk_probeLog(@"[boot] === v1.0.67 shrink->legacy bridge, pid=%d ===", (int)getpid());
-    } @catch (NSException *e) {}
+// 三个条件全满足才改道；否则一律转发原实现（行为与官方完全一致）
+static inline BOOL tgk_bridgeReady(void) {
+    return (g_impLegacy254 && g_selLegacy254 && g_legacyShrink);
 }
 
-// ---- 改道状态 ----
-static Class  g_floatCls     = Nil;    // TOJBClass012（浮窗控制器，混淆名可能随版本变）
-static IMP    g_impNoAnim    = NULL;   // closeWindowWithoutTerminatingProcessWithoutAnimation
-static IMP    g_impSkipAnim  = NULL;   // closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:
-static IMP    g_impLegacy254 = NULL;   // TOJBMETHOD254 = 原版旧动画入口
-static SEL    g_selLegacy254 = NULL;
-static BOOL   g_inLegacy     = NO;     // 正在执行 legacy 路径（防重入）
-static CFAbsoluteTime g_swallowUntil = 0;  // 改道后的余波窗口（第二个调用要吞掉）
-
-// 余波窗口 0.6s：缩小按钮会连续提交两个关闭调用，第一个已改道成动画，
-// 第二个若照常执行会把刚起的动画直接掐掉 → 必须吞。
-#define kSwallowWindow   0.6
-
-static BOOL tgk_bridgeReady(void) {
-    if (!g_floatCls || !g_impLegacy254 || !g_selLegacy254) return NO;
-    return tgk_bool(@"floatingLegacyShrinkAnimation", YES);
-}
-
-static BOOL tgk_inSwallowWindow(void) {
-    return CFAbsoluteTimeGetCurrent() < g_swallowUntil;
-}
-
-// 诊断：打印当前可见的 TOJB 浮窗窗口状态（不改变任何行为，只写日志）
-static void tgk_logFloatingWindows(const char *tag) {
-    @try {
-        int n = 0;
-        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
-            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
-            for (UIWindow *w in ((UIWindowScene *)sc).windows) {
-                const char *cn = class_getName([w class]);
-                if (!cn || strncmp(cn, "TOJB", 4) != 0) continue;
-                if (w.hidden || w.alpha <= 0.01) continue;
-                n++;
-                tgk_probeLog(@"[bridge] %s win=%s frame=%.0fx%.0f alpha=%.2f lvl=%.0f",
-                             tag, cn, w.frame.size.width, w.frame.size.height,
-                             w.alpha, (double)w.windowLevel);
-            }
-        }
-        if (n == 0) tgk_probeLog(@"[bridge] %s no visible TOJB window", tag);
-    } @catch (NSException *e) {}
-}
-
-// 执行改道：走原版 TOJBMETHOD254（旧版上移缩进灵动岛）
+// 改道：走原版 TOJBMETHOD254
 static void tgk_callLegacy(id self) {
-    g_inLegacy     = YES;
-    g_swallowUntil = CFAbsoluteTimeGetCurrent() + kSwallowWindow;
-    tgk_logFloatingWindows("before");
+    g_inLegacy = YES;
+    if (g_logOn) tgk_probeLog(@"[bridge] SHRINK -> TOJBMETHOD254");
     @try {
         ((void (*)(id, SEL))g_impLegacy254)(self, g_selLegacy254);
     } @catch (NSException *e) {
-        tgk_probeLog(@"[bridge] legacy threw: %@", e);
+        if (g_logOn) tgk_probeLog(@"[bridge] legacy threw: %@", e);
     }
     g_inLegacy = NO;
-    // 0.9s 后回看：窗口若还大拉拉地在那儿 = legacy 路径没真缩小（下一版再修）
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        tgk_logFloatingWindows("after0.9s");
-    });
 }
 
+// 缩小按钮入口
 static void tgk_hkNoAnim(id self, SEL _cmd) {
-    if (tgk_bridgeReady() && !g_inLegacy) {
-        if (tgk_inSwallowWindow()) {
-            tgk_probeLog(@"[bridge] swallow WithoutAnimation (tail of shrink)");
-            return;
-        }
-        tgk_probeLog(@"[bridge] SHRINK TAP -> TOJBMETHOD254 (legacy animation)");
+    if (g_inLegacy) return;              // legacy 路径内部回调：吞掉，避免重复关闭打断动画
+    if (tgk_bridgeReady()) {
         tgk_callLegacy(self);
         return;
     }
     if (g_impNoAnim) ((void (*)(id, SEL))g_impNoAnim)(self, _cmd);
 }
 
+// 同族收尾。实测缩小按钮不直接调它（是 NoAnim 执行链内部收尾），
+// 这里留一道保险：若别的路径直接调它，同样改道，避免「有的有动画有的没有」。
 static void tgk_hkSkipAnim(id self, SEL _cmd, BOOL skip) {
-    if (tgk_bridgeReady() && !g_inLegacy) {
-        if (tgk_inSwallowWindow()) {
-            tgk_probeLog(@"[bridge] swallow SkippingAnimation (tail of shrink)");
-            return;
-        }
-        tgk_probeLog(@"[bridge] SHRINK TAP -> TOJBMETHOD254 (legacy animation)");
+    if (g_inLegacy) return;
+    if (tgk_bridgeReady()) {
         tgk_callLegacy(self);
         return;
     }
     if (g_impSkipAnim) ((void (*)(id, SEL, BOOL))g_impSkipAnim)(self, _cmd, skip);
 }
 
-// 定位浮窗类：优先 TOJBClass012，找不到再扫所有 TOJB* 类（混淆编号可能变）
+// 定位浮窗类：命中硬编码 TOJBClass012 直接返回，找不到才扫 TOJB* 前缀兜底
 static Class tgk_locateFloatingClass(void) {
     SEL sNo  = sel_registerName("closeWindowWithoutTerminatingProcessWithoutAnimation");
     SEL sLeg = sel_registerName("TOJBMETHOD254");
@@ -409,36 +366,30 @@ static void tgk_installShrinkBridge(void) {
     SEL sLeg  = sel_registerName("TOJBMETHOD254");
     g_selLegacy254 = sLeg;
 
-    // 取原版动画入口（未装 hook，直接调）
     if (!g_impLegacy254) {
         Method m = class_getInstanceMethod(g_floatCls, sLeg);
         if (m) g_impLegacy254 = method_getImplementation(m);
     }
+    if (!g_impLegacy254) return;   // 没有动画入口就绝不 hook（否则缩小会变成没反应）
 
-    // 缩小按钮 1/2：无参 → 签名必须 (self,_cmd) 两个参数，否则不装（防参数错传崩溃）
+    // 签名用 method_getNumberOfArguments 校验，参数错传会崩
     if (!g_impNoAnim) {
         Method m = class_getInstanceMethod(g_floatCls, sNo);
         if (m && method_getNumberOfArguments(m) == 2) {
             MSHookMessageEx(g_floatCls, sNo, (IMP)tgk_hkNoAnim, (IMP *)&g_impNoAnim);
-            tgk_probeLog(@"[bridge] hooked -[%s %s]",
-                         class_getName(g_floatCls), "closeWindowWithoutTerminatingProcessWithoutAnimation");
+            if (g_logOn) tgk_probeLog(@"[bridge] hooked NoAnim");
         }
     }
-
-    // 缩小按钮 2/2：一个 BOOL 参数 → (self,_cmd,BOOL) 三个参数
     if (!g_impSkipAnim) {
         Method m = class_getInstanceMethod(g_floatCls, sSkip);
         if (m && method_getNumberOfArguments(m) == 3) {
             MSHookMessageEx(g_floatCls, sSkip, (IMP)tgk_hkSkipAnim, (IMP *)&g_impSkipAnim);
-            tgk_probeLog(@"[bridge] hooked -[%s %s]",
-                         class_getName(g_floatCls), "closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:");
+            if (g_logOn) tgk_probeLog(@"[bridge] hooked SkipAnim");
         }
     }
-
-    tgk_probeLog(@"[bridge] cls=%s legacy254=%p noAnim=%p skipAnim=%p",
-                 g_floatCls ? class_getName(g_floatCls) : "nil",
-                 (void *)g_impLegacy254, (void *)g_impNoAnim, (void *)g_impSkipAnim);
+    if (g_logOn) tgk_probeLog(@"[bridge] installed cls=%s", class_getName(g_floatCls));
 }
+
 // ====================================================================
 // 长截图红点提示（Snap Vision 长截图插件配套）
 // ====================================================================
