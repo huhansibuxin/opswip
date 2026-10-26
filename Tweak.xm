@@ -258,7 +258,15 @@ static void reloadSettings(void) {
 //   点四周 = UITapGestureRecognizer(target=TOJBClass012) → -[TOJBClass012 TOJBMETHOD254]
 //     = 旧版「上移 + 挤压缩进灵动岛」动画（读 floatingUseLegacyCloseAnimation=1 → 0xa24ec）。
 // 做法：缩小按钮改道到 TOJBMETHOD254（原版动画，不自造曲线）。
-// 性能：点击路径只有「3 个指针判空 + 1 个开关缓存判断」，无 IO / 无 KVC / 无遍历 / 无 XPC。
+// 性能：点击路径只有「2 个指针判空 + 1 个开关缓存判断 + 1 次 getter 消息」，无 IO / 无 KVC / 无遍历 / 无 XPC。
+//
+// v1.0.69 修复（老板实测）：微信输入法（wxkb）调用回调关闭浮窗时，改道会让它变成
+// 「清理微信输入法后台 → 输入法再次跳转」。根因在 254 的第一句：
+//     0xb7100  bl  0xe38e0            ; objc_msgSend(self, isClosingWithKeepAliveAnimation)
+//     0xb7104  tbnz w0,#0, 0xb73f4    ; 为 YES 时直接 return，什么都不做
+// 保活关闭（keep-alive）本来只需关窗口、保留进程；被我们改道后 254 空转返回，
+// 原生关闭从未执行，上层只能走保活超时清理 → 进程被回收 → 再次唤起 = "又跳一次"。
+// 所以加保活守卫：isClosingWithKeepAliveAnimation == YES 一律走原实现（无动画但不清理后台）。
 
 static Class  g_floatCls     = Nil;    // TOJBClass012（浮窗控制器）
 static IMP    g_impNoAnim    = NULL;   // closeWindowWithoutTerminatingProcessWithoutAnimation
@@ -266,6 +274,12 @@ static IMP    g_impSkipAnim  = NULL;   // closeWindowWithoutTerminatingProcessSk
 static IMP    g_impLegacy254 = NULL;   // TOJBMETHOD254 = 原版旧动画入口
 static SEL    g_selLegacy254 = NULL;
 static BOOL   g_inLegacy     = NO;     // 正在跑 legacy 路径：内部回调直接吞，别重复关
+// v1.0.69 保活守卫：TOJBMETHOD254 第一句就是 [self isClosingWithKeepAliveAnimation]，
+// 为 YES 时它直接 return（不做任何关闭）。我们若强行改道过去，原生关闭就永远不执行，
+// 上层（微信输入法 wxkb、分屏宿主）只能走保活超时清理 → 变成"清理后台"，进程被回收
+// 后再次被唤起 = 用户看到的"输入法又跳一次"。所以这条为 YES 时必须走原实现。
+static IMP    g_impKeepAlive = NULL;   // isClosingWithKeepAliveAnimation
+static SEL    g_selKeepAlive = NULL;
 
 // 诊断日志：g_logOn 关闭时每个调用只多一次 BOOL 判断，零写盘零格式化。
 static void tgk_probeLog(NSString *fmt, ...) {
@@ -291,6 +305,13 @@ static inline BOOL tgk_bridgeReady(void) {
     return (g_impLegacy254 && g_selLegacy254 && g_legacyShrink);
 }
 
+// 保活关闭判定（微信输入法 / keep-alive 宿主就是走这条路）。
+// 取不到 IMP 时保守返回 YES：宁可不给动画，也不能把"只关窗口"变成"清理后台"。
+static inline BOOL tgk_isKeepAliveClose(id self) {
+    if (!g_impKeepAlive || !g_selKeepAlive) return YES;
+    return ((BOOL (*)(id, SEL))g_impKeepAlive)(self, g_selKeepAlive);
+}
+
 // 改道：走原版 TOJBMETHOD254
 static void tgk_callLegacy(id self) {
     g_inLegacy = YES;
@@ -307,8 +328,11 @@ static void tgk_callLegacy(id self) {
 static void tgk_hkNoAnim(id self, SEL _cmd) {
     if (g_inLegacy) return;              // legacy 路径内部回调：吞掉，避免重复关闭打断动画
     if (tgk_bridgeReady()) {
-        tgk_callLegacy(self);
-        return;
+        if (!tgk_isKeepAliveClose(self)) {
+            tgk_callLegacy(self);
+            return;
+        }
+        if (g_logOn) tgk_probeLog(@"[bridge] keep-alive close -> orig (no animation)");
     }
     if (g_impNoAnim) ((void (*)(id, SEL))g_impNoAnim)(self, _cmd);
 }
@@ -317,7 +341,7 @@ static void tgk_hkNoAnim(id self, SEL _cmd) {
 // 这里留一道保险：若别的路径直接调它，同样改道，避免「有的有动画有的没有」。
 static void tgk_hkSkipAnim(id self, SEL _cmd, BOOL skip) {
     if (g_inLegacy) return;
-    if (tgk_bridgeReady()) {
+    if (tgk_bridgeReady() && !tgk_isKeepAliveClose(self)) {
         tgk_callLegacy(self);
         return;
     }
@@ -356,7 +380,7 @@ static Class tgk_locateFloatingClass(void) {
 }
 
 static void tgk_installShrinkBridge(void) {
-    if (g_impNoAnim && g_impSkipAnim && g_impLegacy254) return;   // 已装好
+    if (g_impNoAnim && g_impSkipAnim && g_impLegacy254 && g_impKeepAlive) return;   // 已装好
 
     if (!g_floatCls) g_floatCls = tgk_locateFloatingClass();
     if (!g_floatCls) return;   // TrollOpen 还没加载完，等下一次重试
@@ -364,7 +388,17 @@ static void tgk_installShrinkBridge(void) {
     SEL sNo   = sel_registerName("closeWindowWithoutTerminatingProcessWithoutAnimation");
     SEL sSkip = sel_registerName("closeWindowWithoutTerminatingProcessSkippingAnimationAndBackgroundUpdate:");
     SEL sLeg  = sel_registerName("TOJBMETHOD254");
+    SEL sKeep = sel_registerName("isClosingWithKeepAliveAnimation");
     g_selLegacy254 = sLeg;
+
+    // 保活判定（必须拿到，拿不到就不改道，见 tgk_isKeepAliveClose）
+    if (!g_impKeepAlive) {
+        Method m = class_getInstanceMethod(g_floatCls, sKeep);
+        if (m && method_getNumberOfArguments(m) == 2) {
+            g_impKeepAlive = method_getImplementation(m);
+            g_selKeepAlive = sKeep;
+        }
+    }
 
     if (!g_impLegacy254) {
         Method m = class_getInstanceMethod(g_floatCls, sLeg);
