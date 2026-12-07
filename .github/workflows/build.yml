@@ -7,28 +7,17 @@ on:
 
 jobs:
   build:
+    # macos-14 的 runner 已退役，统一用 15
     runs-on: macos-15
-    strategy:
-      matrix:
-        variant: [rootless, roothide]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Theos (rootless)
-        if: matrix.variant == 'rootless'
-        run: |
-          git clone --recurse-submodules https://github.com/theos/theos.git ${{ runner.temp }}/theos
-          find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
-          echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
-          echo "THEOS_PACKAGE_SCHEME=rootless" >> $GITHUB_ENV
-
       - name: Setup Theos (roothide)
-        if: matrix.variant == 'roothide'
         run: |
-          # roothide 必须用 roothide 官方 fork 的 theos(普通 theos 不认 roothide scheme,
-          # scheme 模块在 fork 的 vendor/mod/roothide/ 下, CCCurrentModule 同款流程)。
+          # roothide 必须用 roothide 官方 fork 的 theos（普通 theos 不认 roothide scheme，
+          # scheme 模块在 fork 的 vendor/mod/roothide/ 下）。
           git clone --recurse-submodules https://github.com/roothide/theos.git ${{ runner.temp }}/theos
           find ${{ runner.temp }}/theos/bin -name "*.pl" -exec sed -i '' '1s|#!/usr/bin/perl|#!/usr/bin/env perl|' {} \;
           echo "THEOS=${{ runner.temp }}/theos" >> $GITHUB_ENV
@@ -53,13 +42,10 @@ jobs:
 
       - name: Re-sign and ensure TweakInject layout
         run: |
-          # theos 已按 INSTALL_PATH=/usr/lib/TweakInject + scheme 前缀规则安装 dylib+plist：
-          #   rootless scheme → /var/jb/usr/lib/TweakInject（官方 theos 设 INSTALL_PREFIX=/var/jb）
-          #   roothide scheme → 真实路径 /usr/lib/TweakInject（fork 的 roothide 模块
-          #                     vendor/mod/roothide/package.mk 为空 = 不设 INSTALL_PREFIX，已核实）
-          # 兜底：若某些 theos 版本把文件装到别处，复制进 TweakInject；ldid -S 重签确保 ElleKit 加载。
-          # 关键：TweakInject 目录从 deb 实际内容推导，不硬编码 /var/jb 前缀（两变体通吃）。
-          # 用 != 比较+条件 cp 避免"源==目标"时 cp 报 identical 退出 1（9ff5666 构建失败根因）。
+          # roothide scheme 安装到真实路径 /usr/lib/TweakInject（fork 的 roothide 模块
+          # vendor/mod/roothide/package.mk 为空 = 不设 INSTALL_PREFIX）。
+          # 兜底：若 theos 把文件装到别处，复制进 TweakInject；ldid -S 重签确保 ElleKit 加载。
+          # 用 != 比较 + 条件 cp，避免"源==目标"时 cp 报 identical 退出 1。
           DEB=$(find packages -name '*.deb' | head -1)
           echo "deb: $DEB"
           WORK=/tmp/tgk_pkg
@@ -77,7 +63,6 @@ jobs:
               echo "dylib already in TweakInject: $DEST"
               ;;
             *)
-              # theos 装到了非 TweakInject 目录 → 挪进 TweakInject
               DEST="$WORK/root/usr/lib/TweakInject"
               mkdir -p "$DEST"
               [ "$SRC_DYLIB" != "$DEST/TrollGestureKiller.dylib" ] && cp -f "$SRC_DYLIB" "$DEST/"
@@ -91,15 +76,7 @@ jobs:
           dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
           echo "re-packed: $DEB"
 
-      - name: Upload deb (rootless)
-        if: matrix.variant == 'rootless'
-        uses: actions/upload-artifact@v4
-        with:
-          name: TrollGestureKiller-rootless
-          path: packages/*.deb
-
       - name: Upload deb (roothide)
-        if: matrix.variant == 'roothide'
         uses: actions/upload-artifact@v4
         with:
           name: TrollGestureKiller-roothide
