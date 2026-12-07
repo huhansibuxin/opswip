@@ -64,12 +64,14 @@ static BOOL g_splitTopLeft = YES;
 // v1.2.0：分屏位置诊断日志（默认关；只在命中时写盘，非高频）
 static BOOL g_splitDebug   = NO;
 
-// 左上角落点（v1.2.2 按实拍校准）：
-//   老板手动把浮窗滑到最左上的落点实测 = (4.3, 63.3) pt（1290x2796 截图 /3 反推）
-//   程序设 (12,59) 时实测 = (11.3, 58.3) pt，左边差 7pt 肉眼可见
-//   ⇒ 改 (4, 63)：左边贴边、顶部与手动落点齐平（63 > 灵动岛底 48，不遮挡）
-static const CGFloat kSplitLeftInset = 4.0;
-static const CGFloat kSplitTopInset  = 63.0;
+// 左上角落点（v1.2.3：完全贴边 + 可配置）
+//   (0,0) = 窗口左上角与屏幕左上角完全重合，这是老板要的效果。
+//   v1.2.2 的 4/63 是误采样：那是「手动把浮窗滑到极限」后量到的位置，
+//   属于 TrollOpen 自己的最小吸附边距，不是屏幕边缘 → 作废。
+//   设置页「分屏左边距 / 分屏上边距」可随时覆盖（0 = 完全贴边），改动立即生效。
+static const CGFloat kSplitInsetDefault = 0.0;
+static CGFloat g_splitLeftInset = 0.0;
+static CGFloat g_splitTopInset  = 0.0;
 // 屏幕物理宽度缓存（setFrame 高频路径上不做 UIScreen 消息发送）
 static CGFloat g_splitScreenW = 0;
 // 已校正次数上限（防止 TrollOpen 重排把我们拉回中间时反复纠正）
@@ -142,6 +144,27 @@ static void tgk_splitLog(NSString *line) {
 // 现在只保留 tgk_splitLog 记录"命中"那一行（每次分屏最多 3 行），便于核对落点。
 // ====================================================================
 
+// 设置页 PSEditTextCell 读数值。
+// 走纯 CFPreferences（与 tgk_bool 同族）—— 本函数会在 %ctor 里被调用，
+// 绝不能用 NSUserDefaults 之类的高层封装，避免重演 UIScreen 那类初始化期崩溃。
+// 与 tgk_dotCoord 的关键区别：边距 0 是合法值（完全贴边），不能用 val > 0 判断。
+// 空字符串 / 超范围 → 回退默认。
+static CGFloat tgk_insetValue(NSString *key, CGFloat def) {
+    CFPropertyListRef v = CFPreferencesCopyAppValue((CFStringRef)key,
+                                                    (CFStringRef)kDefaultsDomain);
+    if (!v) return def;
+    double val = -1.0;
+    CFTypeID t = CFGetTypeID(v);
+    if (t == CFStringGetTypeID()) {
+        val = [(__bridge NSString *)v doubleValue];
+    } else if (t == CFNumberGetTypeID()) {
+        CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &val);
+    }
+    CFRelease(v);
+    if (val >= 0.0 && val <= 400.0) return (CGFloat)val;
+    return def;
+}
+
 // 屏宽懒取：只有真的走到 setFrame 判定时才问 UIKit（此时 App 已完全就绪）。
 // 非主线程一律返回兜底值，绝不跨线程碰 UIScreen。
 static CGFloat tgk_screenWidth(void) {
@@ -178,8 +201,8 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
     CGRect nf = f;
-    nf.origin.x = kSplitLeftInset;
-    nf.origin.y = kSplitTopInset;
+    nf.origin.x = g_splitLeftInset;
+    nf.origin.y = g_splitTopInset;
     *outFrame = nf;
 
     if (g_splitDebug) {
@@ -316,6 +339,8 @@ static void reloadSettings(void) {
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
     g_snapVision   = tgk_bool(kSnapVisionKey,  YES);    // 长截图红点开关（缓存）
     g_splitTopLeft = tgk_bool(kSplitTopLeftKey, YES);   // 分屏默认左上（缓存）
+    g_splitLeftInset = tgk_insetValue(@"splitLeftInset", kSplitInsetDefault);  // 落点 X（默认 0=贴左）
+    g_splitTopInset  = tgk_insetValue(@"splitTopInset",  kSplitInsetDefault);  // 落点 Y（默认 0=贴顶）
     g_splitDebug   = tgk_bool(kSplitDebugKey,   YES);   // 命中日志（默认开，每次分屏最多 3 行）
     applyDisable();
 }
