@@ -64,9 +64,12 @@ static BOOL g_splitTopLeft = YES;
 // v1.2.0：分屏位置诊断日志（默认关；只在命中时写盘，非高频）
 static BOOL g_splitDebug   = NO;
 
-// 左上角落点：屏幕左上留 12pt 边距，顶部避开状态栏（iPhone 14 Pro Max 安全区 59pt）
-static const CGFloat kSplitLeftInset = 12.0;
-static const CGFloat kSplitTopInset  = 59.0;
+// 左上角落点（v1.2.2 按实拍校准）：
+//   老板手动把浮窗滑到最左上的落点实测 = (4.3, 63.3) pt（1290x2796 截图 /3 反推）
+//   程序设 (12,59) 时实测 = (11.3, 58.3) pt，左边差 7pt 肉眼可见
+//   ⇒ 改 (4, 63)：左边贴边、顶部与手动落点齐平（63 > 灵动岛底 48，不遮挡）
+static const CGFloat kSplitLeftInset = 4.0;
+static const CGFloat kSplitTopInset  = 63.0;
 // 屏幕物理宽度缓存（setFrame 高频路径上不做 UIScreen 消息发送）
 static CGFloat g_splitScreenW = 0;
 // 已校正次数上限（防止 TrollOpen 重排把我们拉回中间时反复纠正）
@@ -132,55 +135,14 @@ static void tgk_splitLog(NSString *line) {
 }
 
 // ====================================================================
-// v1.2.1 诊断探针：定位「居中」到底由谁决定（window frame / center / transform）
-// 只在诊断版打开（TGK_SPLIT_PROBE=1），去重 + 上限 400 行，避免刷爆日志
+// v1.2.1 的诊断探针在 v1.2.2 已全部移除（结论已拿到，见 setFrame hook 处的注释）：
+//   · UIWindow -setFrame:  → 所有窗口恒为整屏 430x932，与浮窗定位无关
+//   · setCenter: / setTransform: → 只用于缩放与关闭动画，不决定最终位置
+//   · 8 层视图链 dump、去重集合、400 行上限 → 诊断用，已无用
+// 现在只保留 tgk_splitLog 记录"命中"那一行（每次分屏最多 3 行），便于核对落点。
 // ====================================================================
-#define TGK_SPLIT_PROBE 1
-static NSMutableSet  *g_probeKeys  = nil;
-static NSUInteger     g_probeLines = 0;
-static BOOL           g_probeDumped = NO;
-static const NSUInteger kProbeMaxLines = 400;
 
-static void tgk_probeLog(NSString *key, NSString *line) {
-#if TGK_SPLIT_PROBE
-    if (!g_splitDebug) return;
-    if (g_probeLines >= kProbeMaxLines) return;
-    if (!g_probeKeys) g_probeKeys = [NSMutableSet new];
-    if (key) {
-        if ([g_probeKeys containsObject:key]) return;
-        [g_probeKeys addObject:key];
-    }
-    g_probeLines++;
-    tgk_splitLog(line);
-#endif
-}
-
-// 从小窗向上打 8 层视图链：类名 / frame / center / bounds / transform
-static void tgk_probeChain(UIView *v, const char *tag) {
-    NSMutableString *s = [NSMutableString stringWithFormat:@"[chain:%s] 视图链（自下向上）", tag];
-    UIView *cur = v;
-    for (int i = 0; i < 8 && cur; i++) {
-        CGRect f = cur.frame;
-        CGAffineTransform t = cur.transform;
-        BOOL isWin = [cur isKindOfClass:[UIWindow class]];
-        [s appendFormat:@"\n  %d %s%s f=(%.0f,%.0f,%.0f,%.0f) c=(%.0f,%.0f) b=(%.0f,%.0f) sx=%.3f%@",
-            i, class_getName(object_getClass(cur)), isWin ? "(WIN)" : "",
-            f.origin.x, f.origin.y, f.size.width, f.size.height,
-            cur.center.x, cur.center.y,
-            cur.bounds.size.width, cur.bounds.size.height, t.a,
-            cur.hidden ? @" HIDDEN" : @""];
-        cur = cur.superview;
-    }
-    tgk_splitLog(s);
-}
-
-// 探针快判：只看类名前缀，不遍历父类链（setCenter/setTransform 在 SpringBoard 里调用极频繁）
-static inline BOOL tgk_isTOJB(UIView *v) {
-    const char *n = class_getName(object_getClass(v));
-    return n && strncmp(n, "TOJB", 4) == 0;
-}
-
-// 屏宽懒取：只有真的走到 setFrame/center 判定时才问 UIKit（此时 App 已完全就绪）。
+// 屏宽懒取：只有真的走到 setFrame 判定时才问 UIKit（此时 App 已完全就绪）。
 // 非主线程一律返回兜底值，绝不跨线程碰 UIScreen。
 static CGFloat tgk_screenWidth(void) {
     if (g_splitScreenW > 0) return g_splitScreenW;
@@ -354,7 +316,7 @@ static void reloadSettings(void) {
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
     g_snapVision   = tgk_bool(kSnapVisionKey,  YES);    // 长截图红点开关（缓存）
     g_splitTopLeft = tgk_bool(kSplitTopLeftKey, YES);   // 分屏默认左上（缓存）
-    g_splitDebug   = tgk_bool(kSplitDebugKey,   YES) || (TGK_SPLIT_PROBE != 0);  // 诊断版强制开
+    g_splitDebug   = tgk_bool(kSplitDebugKey,   YES);   // 命中日志（默认开，每次分屏最多 3 行）
     applyDisable();
 }
 
@@ -402,27 +364,10 @@ static void reloadSettings(void) {
 
 %hook UIView
 - (void)setFrame:(CGRect)frame {
-#if TGK_SPLIT_PROBE
-    // 诊断版：只要 TOJB 视图的尺寸像浮窗（屏宽 30%~96% 且竖长）就记一笔，
-    // 无论是否居中 —— 用来确认 setFrame 到底有没有被调用到。
-    if (g_splitDebug && tgk_isTOJB(self)) {
-        CGFloat sw = tgk_screenWidth();
-        CGFloat w = frame.size.width, h = frame.size.height;
-        if (w >= sw * 0.30 && w <= sw * 0.96 && h > w) {
-            const char *cn = class_getName(object_getClass(self));
-            tgk_probeLog([NSString stringWithFormat:@"F|%s|%.0f,%.0f,%.0f,%.0f", cn,
-                          frame.origin.x, frame.origin.y, w, h],
-                [NSString stringWithFormat:@"[setFrame] %s f=(%.1f,%.1f,%.1f,%.1f) center=(%.1f,%.1f) sx=%.3f",
-                 cn, frame.origin.x, frame.origin.y, w, h,
-                 self.center.x, self.center.y, self.transform.a]);
-            if (!g_probeDumped) {
-                g_probeDumped = YES;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ tgk_probeChain(self, "setFrame"); });
-            }
-        }
-    }
-#endif
+    // v1.2.2 已删除：全量 [setFrame] 打印 + 视图链 dump（诊断完成，结果见下）。
+    // 实测结论：唯一承载浮窗位置的就是 TOJBClass012 自身的 setFrame:；
+    //   视图链 = TOJBClass012(小窗) → UIView(430x932) → TOJBClass015(整屏窗口)。
+    //   命中时原始 frame 恒为水平居中 (75.3,163.1,279.5,605.8)。
     // v1.2.0：分屏浮窗首次摆放（水平居中）→ 平移 center 到左上角，size 不变。
     // 开关关闭时只有一次 BOOL 判断，直接透传，零额外开销。
     if (g_splitTopLeft) {
@@ -434,42 +379,9 @@ static void reloadSettings(void) {
     }
     %orig;
 }
-#if TGK_SPLIT_PROBE
-// 诊断：位置是否走 setCenter: 而不是 setFrame:
-- (void)setCenter:(CGPoint)center {
-    if (g_splitDebug && tgk_isTOJB(self)) {
-        CGFloat sw = tgk_screenWidth();
-        CGSize b = self.bounds.size;
-        if (b.width >= sw * 0.30 && b.width <= sw * 0.96 && b.height > b.width) {
-            const char *cn = class_getName(object_getClass(self));
-            tgk_probeLog([NSString stringWithFormat:@"C|%s|%.0f,%.0f", cn, center.x, center.y],
-                [NSString stringWithFormat:@"[setCenter] %s c=(%.1f,%.1f) b=(%.1f,%.1f) sx=%.3f",
-                 cn, center.x, center.y, b.width, b.height, self.transform.a]);
-            if (!g_probeDumped) {
-                g_probeDumped = YES;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{ tgk_probeChain(self, "setCenter"); });
-            }
-        }
-    }
-    %orig;
-}
-// 诊断：位置是否走 transform（缩放/平移）
-- (void)setTransform:(CGAffineTransform)transform {
-    if (g_splitDebug && tgk_isTOJB(self)) {
-        CGFloat sw = tgk_screenWidth();
-        CGSize b = self.bounds.size;
-        if (b.width >= sw * 0.30 && b.width <= sw * 0.96 && b.height > b.width) {
-            const char *cn = class_getName(object_getClass(self));
-            tgk_probeLog([NSString stringWithFormat:@"T|%s|%.2f,%.2f,%.2f", cn, transform.a, transform.tx, transform.ty],
-                [NSString stringWithFormat:@"[setTransform] %s sx=%.3f tx=%.1f ty=%.1f b=(%.1f,%.1f) c=(%.1f,%.1f)",
-                 cn, transform.a, transform.tx, transform.ty, b.width, b.height,
-                 self.center.x, self.center.y]);
-        }
-    }
-    %orig;
-}
-#endif
+// v1.2.2 已删除：setCenter: / setTransform: 探针。
+// 日志证明二者只用于缩放与关闭动画（sx=0.05→0.08→1.0、c=(215,466) 复位到屏幕中心），
+// 最终位置由紧随其后的 setFrame: 决定，无需参与定位，删掉以减轻 SpringBoard 高频路径负担。
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
@@ -481,24 +393,9 @@ static void reloadSettings(void) {
 }
 %end
 
-#if TGK_SPLIT_PROBE
-// 诊断：UIWindow 自己重写了 setFrame:，不经过 UIView 的 hook，必须单独挂
-%hook UIWindow
-- (void)setFrame:(CGRect)frame {
-    if (g_splitDebug) {
-        const char *cn = class_getName(object_getClass(self));
-        id sc = self.windowScene;
-        NSString *scn = sc ? [NSString stringWithUTF8String:class_getName(object_getClass(sc))] : @"nil";
-        tgk_probeLog([NSString stringWithFormat:@"WF|%s|%.0f,%.0f,%.0f,%.0f", cn,
-                      frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
-            [NSString stringWithFormat:@"[win.setFrame] %s f=(%.1f,%.1f,%.1f,%.1f) scene=%@ lvl=%.1f hidden=%d",
-             cn, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
-             scn, (double)self.windowLevel, (int)self.hidden]);
-    }
-    %orig;
-}
-%end
-#endif
+// v1.2.2 已删除：曾 hook UIWindow -setFrame: 做探针。
+// 日志证明所有窗口（SBRootSceneWindow / TOJBClass015 / TOJBClass022 / SBBannerWindow…）
+// 恒为整屏 430x932，浮窗定位与窗口 frame 无关，整块删除。
 
 // ====================================================================
 // v1.0.68 缩小按钮 → 原版「上移缩进灵动岛」旧动画（生产版，点击路径零开销）
