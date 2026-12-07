@@ -52,7 +52,10 @@ jobs:
         run: |
           # CFLAGS 变化不会触发 Theos 重编（它按时间戳），必须 clean
           make clean
-          sed -i '' 's/^Version: .*/Version: 1.3.0-nolog/' control
+          # 版本号不再硬编码：取 control 里的当前版本，后缀 -nolog（避免每次改版本这里漏改）
+          BASE_VERSION=$(awk '/^Version:/{print $2; exit}' control)
+          sed -i '' "s/^Version: .*/Version: ${BASE_VERSION}-nolog/" control
+          echo "nolog version: ${BASE_VERSION}-nolog"
           make package FINALPACKAGE=1 TGK_NOLOG=1
 
       - name: Re-sign (no log)

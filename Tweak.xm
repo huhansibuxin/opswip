@@ -353,7 +353,7 @@ static void tgk_installSplitHooks(void) {
     if (hooked > 0) {
         g_hkInstalled = YES;
         TGK_LOG([NSString stringWithFormat:
-            @"[hook] 只挂 TOJB* 浮窗类 setFrame: 共 %d 个（其它视图零开销）", hooked]);
+            @"[hook] TOJB setFrame hooked, classes=%d (others zero-cost)", hooked]);
     }
 }
 
