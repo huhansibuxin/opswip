@@ -72,10 +72,10 @@ static BOOL g_splitDebug   = NO;
 static const CGFloat kSplitInsetDefault = 0.0;
 static CGFloat g_splitLeftInset = 0.0;
 static CGFloat g_splitTopInset  = 0.0;
-// 屏幕物理宽度缓存（setFrame 高频路径上不做 UIScreen 消息发送）
-static CGFloat g_splitScreenW = 0;
-// 已校正次数上限（防止 TrollOpen 重排把我们拉回中间时反复纠正）
-static const NSUInteger kSplitFixMax = 3;
+// v1.2.4：屏幕尺寸不再缓存。v1.2.3 把首次取到的 430 永久缓存，
+// 横屏（932x430）时仍按 430 判居中 → dx 恒为正几百 → 判成"不居中" → 横屏整体失效。
+// 现在改为实时取：只有已通过 TOJB 类名 + 尺寸粗筛的调用才会问 UIScreen，频率极低。
+static const NSUInteger kSplitFixMax = 8;   // 已校正次数上限（含旋屏重复摆放，防死循环）
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -165,15 +165,16 @@ static CGFloat tgk_insetValue(NSString *key, CGFloat def) {
     return def;
 }
 
-// 屏宽懒取：只有真的走到 setFrame 判定时才问 UIKit（此时 App 已完全就绪）。
-// 非主线程一律返回兜底值，绝不跨线程碰 UIScreen。
-static CGFloat tgk_screenWidth(void) {
-    if (g_splitScreenW > 0) return g_splitScreenW;
+// 当前方向的屏幕尺寸（实时取，不缓存）。
+//   %ctor 阶段禁止调用：dyld 执行初始化器时 UIKit 未就绪，+[UIScreen mainScreen] 会断言崩溃
+//   （v1.2.0 SpringBoard SIGABRT 就是这么来的）。这里只会在 setFrame 命中路径上被调用。
+//   非主线程直接返回兜底值，绝不跨线程碰 UIScreen。
+static CGRect tgk_screenBounds(void) {
     if ([NSThread isMainThread]) {
-        CGFloat w = [UIScreen mainScreen].bounds.size.width;
-        if (w > 0) { g_splitScreenW = w; return w; }
+        CGRect b = [UIScreen mainScreen].bounds;
+        if (b.size.width > 0 && b.size.height > 0) return b;
     }
-    return 430.0;
+    return CGRectMake(0, 0, 430, 932);
 }
 
 // 命中判定 + 目标 frame 输出；返回 YES 表示这一帧要校正
@@ -187,30 +188,40 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
         if (!isTrollClass(v)) return NO;
     }
 
-    CGFloat sw = tgk_screenWidth();
+    // 浮窗尺寸判定以「屏幕短边」为基准：竖屏短边=宽(430)，横屏短边=高(430)。
+    // 实测浮窗 ∝ 短边：竖屏 279.5/430 = 65%，横屏 201/430 = 47%，同一区间都通过。
+    // 若按「当前屏宽」算，横屏基准会变成 932，横屏浮窗永远达不到 30% → 整体漏判。
+    CGRect sb = tgk_screenBounds();
+    CGFloat shortSide = sb.size.width < sb.size.height ? sb.size.width : sb.size.height;
 
     CGFloat w = f.size.width, h = f.size.height;
-    if (w < sw * 0.30 || w > sw * 0.96) return NO;    // 不是浮窗尺寸（按钮/整屏）
-    if (h <= w) return NO;                            // 浮窗是竖长形
-    CGFloat dx = f.origin.x - (sw - w) / 2.0;
-    if (dx < -2.0 || dx > 2.0) return NO;             // 只纠正“水平居中”
+    if (w < shortSide * 0.30 || w > shortSide * 0.96) return NO;   // 不是浮窗尺寸（按钮/整屏）
+    if (h <= w) return NO;                                         // 浮窗是竖长形（横竖屏都成立）
+
+    // 水平居中判定：容差 ±6（横屏时 TrollOpen 的吸附有约 3pt 偏差，±2 会漏掉）
+    CGFloat dx = f.origin.x - (sb.size.width - w) / 2.0;
+    if (dx < -6.0 || dx > 6.0) return NO;             // 只纠正“水平居中”，用户拖到别的不抢
+
+    CGRect nf = f;
+    nf.origin.x = g_splitLeftInset;
+    nf.origin.y = g_splitTopInset;
+
+    // 已经在目标位置：直接放行，不消耗校正次数（避免旋屏/重排把额度用光）
+    if (fabs(f.origin.x - nf.origin.x) < 0.5 && fabs(f.origin.y - nf.origin.y) < 0.5) return NO;
 
     NSUInteger cnt = [objc_getAssociatedObject(v, &kSplitFixCountKey) unsignedIntegerValue];
     if (cnt >= kSplitFixMax) return NO;
     objc_setAssociatedObject(v, &kSplitFixCountKey, @(cnt + 1),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 
-    CGRect nf = f;
-    nf.origin.x = g_splitLeftInset;
-    nf.origin.y = g_splitTopInset;
     *outFrame = nf;
 
     if (g_splitDebug) {
         tgk_splitLog([NSString stringWithFormat:
-            @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu",
+            @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu scr=%.0fx%.0f",
             cn ? cn : "?", f.origin.x, f.origin.y, w, h,
             nf.origin.x, nf.origin.y, nf.size.width, nf.size.height,
-            (unsigned long)(cnt + 1)]);
+            (unsigned long)(cnt + 1), sb.size.width, sb.size.height]);
     }
     return YES;
 }
@@ -350,7 +361,7 @@ static void reloadSettings(void) {
     // ⚠️ v1.2.1：这里绝对不能访问 UIKit（+[UIScreen mainScreen]）。
     // dyld 执行初始化器时 UIKit 尚未就绪，会走 NSAssertionHandler 直接 abort，
     // 实测导致 SpringBoard 23:06 / 23:09 两次 SIGABRT（栈: UIScreen mainScreen → dylib initializer）。
-    // 屏宽改为首次真正需要时懒取（tgk_screenWidth()）。
+    // 屏幕尺寸一律在 setFrame 命中路径上实时取（tgk_screenBounds()），此处不碰 UIKit。
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
