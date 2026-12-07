@@ -75,6 +75,42 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>TrollOpen 分屏默认位置</string>
+			<key>footerText</key>
+			<string>没在分屏里打开过的 App，首次分屏时 TrollOpen 会把它摆在屏幕正中间。开启本开关后，这类首次打开的浮窗统一落到左上角（左边 12pt、顶部避开状态栏），尺寸、比例、缩放全部保持 TrollOpen 原本的默认值，只改位置。只对「水平居中」的首次摆放生效，手动拖到其他位置的浮窗不会被抢回来；用户拖动过的位置 TrollOpen 仍会照常记忆。诊断日志供排查用：开启后复现一次分屏，SSH 拉 /rootfs/private/var/mobile/Documents/TGK_split.log 可看到命中的类名与原始 frame。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>首次分屏落在左上角</string>
+			<key>key</key>
+			<string>splitDefaultTopLeft</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>分屏位置诊断日志</string>
+			<key>key</key>
+			<string>splitTopLeftDebugLog</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>Snap Vision 长截图指示器</string>
 			<key>footerText</key>
 			<string>长截图插件（Snap Vision）进行长截图时，在状态栏信号栏前显示红色指示点（仿系统指示点位置），长截图停止后约 2 秒自动消失。默认开启；关闭后不显示指示点。</string>

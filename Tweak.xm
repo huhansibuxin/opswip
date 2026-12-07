@@ -45,6 +45,10 @@ static NSString *const kTapKey   = @"disableFloatingTap";   // 禁用窗口点�
 static NSString *const kSnapVisionKey = @"snapVisionIndicator";
 // v1.0.68：缩小按钮走旧版动画开关（默认开）
 static NSString *const kLegacyShrinkKey = @"floatingLegacyShrinkAnimation";
+// v1.2.0：分屏浮窗默认位置改左上角（默认开）
+static NSString *const kSplitTopLeftKey = @"splitDefaultTopLeft";
+// v1.2.0：分屏位置诊断日志（默认关；写入 /var/mobile/TrollOpenJB/TGK_split.log）
+static NSString *const kSplitDebugKey   = @"splitTopLeftDebugLog";
 static NSString *const kDefaultsDomain = @"com.boss.trollgesturekiller";
 static NSString *const kSettingsChanged = @"com.boss.trollgesturekiller-updated";
 static BOOL g_disableDrag = NO;
@@ -54,6 +58,19 @@ static BOOL g_disableTap  = NO;
 static BOOL g_legacyShrink = YES;
 // 长截图红点开关缓存：长截图期间每张图都会走到，查 CFPreferences 就是每张一次 XPC
 static BOOL g_snapVision = YES;
+
+// v1.2.0：分屏默认左上角（缓存开关；setFrame 高频路径上只做一次 BOOL 判断）
+static BOOL g_splitTopLeft = YES;
+// v1.2.0：分屏位置诊断日志（默认关；只在命中时写盘，非高频）
+static BOOL g_splitDebug   = NO;
+
+// 左上角落点：屏幕左上留 12pt 边距，顶部避开状态栏（iPhone 14 Pro Max 安全区 59pt）
+static const CGFloat kSplitLeftInset = 12.0;
+static const CGFloat kSplitTopInset  = 59.0;
+// 屏幕物理宽度缓存（setFrame 高频路径上不做 UIScreen 消息发送）
+static CGFloat g_splitScreenW = 0;
+// 已校正次数上限（防止 TrollOpen 重排把我们拉回中间时反复纠正）
+static const NSUInteger kSplitFixMax = 3;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -67,6 +84,85 @@ static BOOL isTrollClass(id obj) {
         c = class_getSuperclass(c);
     }
     return NO;
+}
+
+// ====================================================================
+// v1.2.0 分屏浮窗默认位置：居中 → 左上角（尺寸完全不动，只平移 center）
+// --------------------------------------------------------------------
+// 背景（实测 + 逆向坐实）：
+//   TrollOpenJB 2.0.1 的浮窗窗口本身是整屏 430x932，视觉上的「小窗」是
+//   TOJB 前缀的容器视图（历史日志：wetype=TOJBClass022 / 微信=TOJBClass015
+//   / 抖音=TOJBW0）。首次打开的 app 没有 layout 记录 → 走默认布局 = 居中；
+//   拖过一次后记录进 UserDefaults(TOJBFloatingWindowLayoutsV2) → 下次复原。
+//   配置项里只有尺寸/缩放/圆角，没有任何位置键 ⇒ 改不了，只能 tweak。
+//
+// 做法：hook UIView -setFrame:，命中「TOJB 容器视图 + 小窗尺寸 + 水平居中」
+//   时只平移 center 到左上角（12, 59），不碰 bounds/size/transform。
+//   为什么改 center 不改 frame：带 transform 的视图设 frame 会反算 bounds，
+//   会把 TrollOpen 的 0.65 缩放弄坏；改 center 只平移，零副作用。
+//   ＊只在「水平居中」时动手 ⇒ 用户手动拖到别处的位置不会被抢回来。
+//   ＊每实例最多纠正 3 次 ⇒ TrollOpen 重排拉回中间时能再掰回来，又不会死循环。
+//   ＊默认开；设置页可关。诊断日志默认关，命中时写
+//   /var/mobile/Documents/TGK_split.log（SSH 读加 /rootfs/private 前缀）。
+static char kSplitFixCountKey;
+
+static void tgk_splitLog(NSString *line) {
+    if (!g_splitDebug) return;
+    NSString *path = @"/var/mobile/Documents/TGK_split.log";
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (!fh) {
+        [[NSData data] writeToFile:path atomically:NO];
+        fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (!fh) return;
+    }
+    @try {
+        [fh seekToEndOfFile];
+        [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } @catch (NSException *e) {}
+}
+
+// 命中判定 + 目标 frame 输出；返回 YES 表示这一帧要校正
+static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
+    if (!g_splitTopLeft || !v) return NO;
+
+    // 快路径：先按类名首 4 字符过滤（TOJB 前缀），不中再走父类链
+    Class c = object_getClass(v);
+    const char *cn = c ? class_getName(c) : NULL;
+    if (!cn || strncmp(cn, "TOJB", 4) != 0) {
+        if (!isTrollClass(v)) return NO;
+    }
+
+    CGFloat sw = g_splitScreenW;
+    if (sw <= 0) {
+        sw = [UIScreen mainScreen].bounds.size.width;   // 兜底：ctor 尚未跑到
+        if (sw <= 0) sw = 430.0;
+    }
+
+    CGFloat w = f.size.width, h = f.size.height;
+    if (w < sw * 0.30 || w > sw * 0.96) return NO;    // 不是浮窗尺寸（按钮/整屏）
+    if (h <= w) return NO;                            // 浮窗是竖长形
+    CGFloat dx = f.origin.x - (sw - w) / 2.0;
+    if (dx < -2.0 || dx > 2.0) return NO;             // 只纠正“水平居中”
+
+    NSUInteger cnt = [objc_getAssociatedObject(v, &kSplitFixCountKey) unsignedIntegerValue];
+    if (cnt >= kSplitFixMax) return NO;
+    objc_setAssociatedObject(v, &kSplitFixCountKey, @(cnt + 1),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    CGRect nf = f;
+    nf.origin.x = kSplitLeftInset;
+    nf.origin.y = kSplitTopInset;
+    *outFrame = nf;
+
+    if (g_splitDebug) {
+        tgk_splitLog([NSString stringWithFormat:
+            @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu",
+            cn ? cn : "?", f.origin.x, f.origin.y, w, h,
+            nf.origin.x, nf.origin.y, nf.size.width, nf.size.height,
+            (unsigned long)(cnt + 1)]);
+    }
+    return YES;
 }
 
 // 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
@@ -192,11 +288,15 @@ static void reloadSettings(void) {
     g_disableTap  = tgk_bool(kTapKey,  YES);
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
     g_snapVision   = tgk_bool(kSnapVisionKey,  YES);    // 长截图红点开关（缓存）
+    g_splitTopLeft = tgk_bool(kSplitTopLeftKey, YES);   // 分屏默认左上（缓存）
+    g_splitDebug   = tgk_bool(kSplitDebugKey,   NO);    // 分屏诊断日志（缓存）
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
+    // v1.2.0：缓存屏幕物理宽度（竖/横屏都是 430，取一次即可，setFrame 路径零消息发送）
+    g_splitScreenW = [UIScreen mainScreen].bounds.size.width;
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -234,6 +334,18 @@ static void reloadSettings(void) {
 }
 
 %hook UIView
+- (void)setFrame:(CGRect)frame {
+    // v1.2.0：分屏浮窗首次摆放（水平居中）→ 平移 center 到左上角，size 不变。
+    // 开关关闭时只有一次 BOOL 判断，直接透传，零额外开销。
+    if (g_splitTopLeft) {
+        CGRect target;
+        if (tgk_splitFixFrame(self, frame, &target)) {
+            %orig(target);          // 只换 origin，size 原样（transform 由 UIKit 反解，视觉尺寸不变）
+            return;
+        }
+    }
+    %orig;
+}
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
