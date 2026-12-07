@@ -106,20 +106,89 @@ static BOOL isTrollClass(id obj) {
 //   /var/mobile/Documents/TGK_split.log（SSH 读加 /rootfs/private 前缀）。
 static char kSplitFixCountKey;
 
+static NSString *g_splitLogPath = nil;
+
 static void tgk_splitLog(NSString *line) {
     if (!g_splitDebug) return;
-    NSString *path = @"/var/mobile/Documents/TGK_split.log";
-    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
-    if (!fh) {
-        [[NSData data] writeToFile:path atomically:NO];
-        fh = [NSFileHandle fileHandleForWritingAtPath:path];
-        if (!fh) return;
+    // 首行时确定可写路径（Documents 优先，SpringBoard 沙盒不允许则退到 Library/SpringBoard）
+    if (!g_splitLogPath) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *p in @[@"/var/mobile/Documents/TGK_split.log",
+                              @"/var/mobile/Library/SpringBoard/TGK_split.log"]) {
+            if (![fm fileExistsAtPath:p]) {
+                [[NSData data] writeToFile:p atomically:NO];
+            }
+            if ([fm isWritableFileAtPath:p]) { g_splitLogPath = p; break; }
+        }
+        if (!g_splitLogPath) return;   // 两处都不可写：静默放弃，不刷屏
     }
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_splitLogPath];
+    if (!fh) return;
     @try {
         [fh seekToEndOfFile];
         [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (NSException *e) {}
+}
+
+// ====================================================================
+// v1.2.1 诊断探针：定位「居中」到底由谁决定（window frame / center / transform）
+// 只在诊断版打开（TGK_SPLIT_PROBE=1），去重 + 上限 400 行，避免刷爆日志
+// ====================================================================
+#define TGK_SPLIT_PROBE 1
+static NSMutableSet  *g_probeKeys  = nil;
+static NSUInteger     g_probeLines = 0;
+static BOOL           g_probeDumped = NO;
+static const NSUInteger kProbeMaxLines = 400;
+
+static void tgk_probeLog(NSString *key, NSString *line) {
+#if TGK_SPLIT_PROBE
+    if (!g_splitDebug) return;
+    if (g_probeLines >= kProbeMaxLines) return;
+    if (!g_probeKeys) g_probeKeys = [NSMutableSet new];
+    if (key) {
+        if ([g_probeKeys containsObject:key]) return;
+        [g_probeKeys addObject:key];
+    }
+    g_probeLines++;
+    tgk_splitLog(line);
+#endif
+}
+
+// 从小窗向上打 8 层视图链：类名 / frame / center / bounds / transform
+static void tgk_probeChain(UIView *v, const char *tag) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"[chain:%s] 视图链（自下向上）", tag];
+    UIView *cur = v;
+    for (int i = 0; i < 8 && cur; i++) {
+        CGRect f = cur.frame;
+        CGAffineTransform t = cur.transform;
+        BOOL isWin = [cur isKindOfClass:[UIWindow class]];
+        [s appendFormat:@"\n  %d %s%s f=(%.0f,%.0f,%.0f,%.0f) c=(%.0f,%.0f) b=(%.0f,%.0f) sx=%.3f%@",
+            i, class_getName(object_getClass(cur)), isWin ? "(WIN)" : "",
+            f.origin.x, f.origin.y, f.size.width, f.size.height,
+            cur.center.x, cur.center.y,
+            cur.bounds.size.width, cur.bounds.size.height, t.a,
+            cur.hidden ? @" HIDDEN" : @""];
+        cur = cur.superview;
+    }
+    tgk_splitLog(s);
+}
+
+// 探针快判：只看类名前缀，不遍历父类链（setCenter/setTransform 在 SpringBoard 里调用极频繁）
+static inline BOOL tgk_isTOJB(UIView *v) {
+    const char *n = class_getName(object_getClass(v));
+    return n && strncmp(n, "TOJB", 4) == 0;
+}
+
+// 屏宽懒取：只有真的走到 setFrame/center 判定时才问 UIKit（此时 App 已完全就绪）。
+// 非主线程一律返回兜底值，绝不跨线程碰 UIScreen。
+static CGFloat tgk_screenWidth(void) {
+    if (g_splitScreenW > 0) return g_splitScreenW;
+    if ([NSThread isMainThread]) {
+        CGFloat w = [UIScreen mainScreen].bounds.size.width;
+        if (w > 0) { g_splitScreenW = w; return w; }
+    }
+    return 430.0;
 }
 
 // 命中判定 + 目标 frame 输出；返回 YES 表示这一帧要校正
@@ -133,11 +202,7 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
         if (!isTrollClass(v)) return NO;
     }
 
-    CGFloat sw = g_splitScreenW;
-    if (sw <= 0) {
-        sw = [UIScreen mainScreen].bounds.size.width;   // 兜底：ctor 尚未跑到
-        if (sw <= 0) sw = 430.0;
-    }
+    CGFloat sw = tgk_screenWidth();
 
     CGFloat w = f.size.width, h = f.size.height;
     if (w < sw * 0.30 || w > sw * 0.96) return NO;    // 不是浮窗尺寸（按钮/整屏）
@@ -289,14 +354,16 @@ static void reloadSettings(void) {
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
     g_snapVision   = tgk_bool(kSnapVisionKey,  YES);    // 长截图红点开关（缓存）
     g_splitTopLeft = tgk_bool(kSplitTopLeftKey, YES);   // 分屏默认左上（缓存）
-    g_splitDebug   = tgk_bool(kSplitDebugKey,   NO);    // 分屏诊断日志（缓存）
+    g_splitDebug   = tgk_bool(kSplitDebugKey,   YES) || (TGK_SPLIT_PROBE != 0);  // 诊断版强制开
     applyDisable();
 }
 
 %ctor {
     g_managedGestures = [NSHashTable weakObjectsHashTable];
-    // v1.2.0：缓存屏幕物理宽度（竖/横屏都是 430，取一次即可，setFrame 路径零消息发送）
-    g_splitScreenW = [UIScreen mainScreen].bounds.size.width;
+    // ⚠️ v1.2.1：这里绝对不能访问 UIKit（+[UIScreen mainScreen]）。
+    // dyld 执行初始化器时 UIKit 尚未就绪，会走 NSAssertionHandler 直接 abort，
+    // 实测导致 SpringBoard 23:06 / 23:09 两次 SIGABRT（栈: UIScreen mainScreen → dylib initializer）。
+    // 屏宽改为首次真正需要时懒取（tgk_screenWidth()）。
 
     reloadSettings();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
@@ -335,6 +402,27 @@ static void reloadSettings(void) {
 
 %hook UIView
 - (void)setFrame:(CGRect)frame {
+#if TGK_SPLIT_PROBE
+    // 诊断版：只要 TOJB 视图的尺寸像浮窗（屏宽 30%~96% 且竖长）就记一笔，
+    // 无论是否居中 —— 用来确认 setFrame 到底有没有被调用到。
+    if (g_splitDebug && tgk_isTOJB(self)) {
+        CGFloat sw = tgk_screenWidth();
+        CGFloat w = frame.size.width, h = frame.size.height;
+        if (w >= sw * 0.30 && w <= sw * 0.96 && h > w) {
+            const char *cn = class_getName(object_getClass(self));
+            tgk_probeLog([NSString stringWithFormat:@"F|%s|%.0f,%.0f,%.0f,%.0f", cn,
+                          frame.origin.x, frame.origin.y, w, h],
+                [NSString stringWithFormat:@"[setFrame] %s f=(%.1f,%.1f,%.1f,%.1f) center=(%.1f,%.1f) sx=%.3f",
+                 cn, frame.origin.x, frame.origin.y, w, h,
+                 self.center.x, self.center.y, self.transform.a]);
+            if (!g_probeDumped) {
+                g_probeDumped = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ tgk_probeChain(self, "setFrame"); });
+            }
+        }
+    }
+#endif
     // v1.2.0：分屏浮窗首次摆放（水平居中）→ 平移 center 到左上角，size 不变。
     // 开关关闭时只有一次 BOOL 判断，直接透传，零额外开销。
     if (g_splitTopLeft) {
@@ -346,6 +434,42 @@ static void reloadSettings(void) {
     }
     %orig;
 }
+#if TGK_SPLIT_PROBE
+// 诊断：位置是否走 setCenter: 而不是 setFrame:
+- (void)setCenter:(CGPoint)center {
+    if (g_splitDebug && tgk_isTOJB(self)) {
+        CGFloat sw = tgk_screenWidth();
+        CGSize b = self.bounds.size;
+        if (b.width >= sw * 0.30 && b.width <= sw * 0.96 && b.height > b.width) {
+            const char *cn = class_getName(object_getClass(self));
+            tgk_probeLog([NSString stringWithFormat:@"C|%s|%.0f,%.0f", cn, center.x, center.y],
+                [NSString stringWithFormat:@"[setCenter] %s c=(%.1f,%.1f) b=(%.1f,%.1f) sx=%.3f",
+                 cn, center.x, center.y, b.width, b.height, self.transform.a]);
+            if (!g_probeDumped) {
+                g_probeDumped = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{ tgk_probeChain(self, "setCenter"); });
+            }
+        }
+    }
+    %orig;
+}
+// 诊断：位置是否走 transform（缩放/平移）
+- (void)setTransform:(CGAffineTransform)transform {
+    if (g_splitDebug && tgk_isTOJB(self)) {
+        CGFloat sw = tgk_screenWidth();
+        CGSize b = self.bounds.size;
+        if (b.width >= sw * 0.30 && b.width <= sw * 0.96 && b.height > b.width) {
+            const char *cn = class_getName(object_getClass(self));
+            tgk_probeLog([NSString stringWithFormat:@"T|%s|%.2f,%.2f,%.2f", cn, transform.a, transform.tx, transform.ty],
+                [NSString stringWithFormat:@"[setTransform] %s sx=%.3f tx=%.1f ty=%.1f b=(%.1f,%.1f) c=(%.1f,%.1f)",
+                 cn, transform.a, transform.tx, transform.ty, b.width, b.height,
+                 self.center.x, self.center.y]);
+        }
+    }
+    %orig;
+}
+#endif
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
@@ -357,9 +481,27 @@ static void reloadSettings(void) {
 }
 %end
 
+#if TGK_SPLIT_PROBE
+// 诊断：UIWindow 自己重写了 setFrame:，不经过 UIView 的 hook，必须单独挂
+%hook UIWindow
+- (void)setFrame:(CGRect)frame {
+    if (g_splitDebug) {
+        const char *cn = class_getName(object_getClass(self));
+        id sc = self.windowScene;
+        NSString *scn = sc ? [NSString stringWithUTF8String:class_getName(object_getClass(sc))] : @"nil";
+        tgk_probeLog([NSString stringWithFormat:@"WF|%s|%.0f,%.0f,%.0f,%.0f", cn,
+                      frame.origin.x, frame.origin.y, frame.size.width, frame.size.height],
+            [NSString stringWithFormat:@"[win.setFrame] %s f=(%.1f,%.1f,%.1f,%.1f) scene=%@ lvl=%.1f hidden=%d",
+             cn, frame.origin.x, frame.origin.y, frame.size.width, frame.size.height,
+             scn, (double)self.windowLevel, (int)self.hidden]);
+    }
+    %orig;
+}
+%end
+#endif
+
 // ====================================================================
 // v1.0.68 缩小按钮 → 原版「上移缩进灵动岛」旧动画（生产版，点击路径零开销）
-// ====================================================================
 // 实机坐实（v1.0.66 探针 + v1.0.67 生产版实测，2026-10-26）：
 //   缩小按钮唯一入口 = -[TOJBClass012 closeWindowWithoutTerminatingProcessWithoutAnimation]
 //     v1.0.67 实测 13 次点击 = 13 次命中、0 次 swallow
