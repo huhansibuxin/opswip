@@ -76,6 +76,8 @@ static CGFloat g_splitTopInset  = 0.0;
 // 横屏（932x430）时仍按 430 判居中 → dx 恒为正几百 → 判成"不居中" → 横屏整体失效。
 // 现在改为实时取：只有已通过 TOJB 类名 + 尺寸粗筛的调用才会问 UIScreen，频率极低。
 static const NSUInteger kSplitFixMax = 8;   // 已校正次数上限（含旋屏重复摆放，防死循环）
+// v1.2.5：横屏原始帧只记一次（诊断用，不刷日志）
+static BOOL g_hjRawLogged = NO;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -193,14 +195,24 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
     // 若按「当前屏宽」算，横屏基准会变成 932，横屏浮窗永远达不到 30% → 整体漏判。
     CGRect sb = tgk_screenBounds();
     CGFloat shortSide = sb.size.width < sb.size.height ? sb.size.width : sb.size.height;
+    BOOL landscape = sb.size.width > sb.size.height;
+
+    // 横屏首帧无条件记一条（放在尺寸过滤之前）：万一横屏尺寸不满足浮窗区间，
+    // 也要能拿到真实 frame，否则日志为空无法定位。
+    if (landscape && g_splitDebug && !g_hjRawLogged) {
+        g_hjRawLogged = YES;
+        tgk_splitLog([NSString stringWithFormat:
+            @"[split:hj] raw %s f=(%.1f,%.1f,%.1f,%.1f) scr=%.0fx%.0f short=%.0f",
+            cn ? cn : "?", f.origin.x, f.origin.y, f.size.width, f.size.height,
+            sb.size.width, sb.size.height, shortSide]);
+    }
 
     CGFloat w = f.size.width, h = f.size.height;
     if (w < shortSide * 0.30 || w > shortSide * 0.96) return NO;   // 不是浮窗尺寸（按钮/整屏）
-    if (h <= w) return NO;                                         // 浮窗是竖长形（横竖屏都成立）
-
-    // 水平居中判定：容差 ±6（横屏时 TrollOpen 的吸附有约 3pt 偏差，±2 会漏掉）
-    CGFloat dx = f.origin.x - (sb.size.width - w) / 2.0;
-    if (dx < -6.0 || dx > 6.0) return NO;             // 只纠正“水平居中”，用户拖到别的不抢
+    // 竖长形；横屏另允许「高度接近满屏」的情况（老板实测横屏上下是满的，
+    // 万一 TrollOpen 把横竖尺寸对调，这条能兜住，避免整块漏判）
+    BOOL tallLike = (h > w) || (landscape && h >= sb.size.height * 0.90);
+    if (!tallLike) return NO;
 
     CGRect nf = f;
     nf.origin.x = g_splitLeftInset;
@@ -208,6 +220,19 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
 
     // 已经在目标位置：直接放行，不消耗校正次数（避免旋屏/重排把额度用光）
     if (fabs(f.origin.x - nf.origin.x) < 0.5 && fabs(f.origin.y - nf.origin.y) < 0.5) return NO;
+
+    if (landscape) {
+        // v1.2.5 横屏专用分支。
+        // 实测：横屏时 TrollOpen 不居中，而是自己摆在「靠左但留边距」的位置，
+        // 所以竖屏的 dx 居中判定永远不成立 → 横屏一条日志都没有。
+        // 老板要求：横屏上下已满屏，只要贴最左 → x=0、y=0。
+        // 保护：只纠正还在屏幕左侧 40% 内的窗口；用户拖到右半边就不抢。
+        if (f.origin.x >= sb.size.width * 0.40) return NO;
+    } else {
+        // 竖屏：只纠正“水平居中”（老板已实测 (0,0) 正确，此路不动）
+        CGFloat dx = f.origin.x - (sb.size.width - w) / 2.0;
+        if (dx < -6.0 || dx > 6.0) return NO;
+    }
 
     NSUInteger cnt = [objc_getAssociatedObject(v, &kSplitFixCountKey) unsignedIntegerValue];
     if (cnt >= kSplitFixMax) return NO;
