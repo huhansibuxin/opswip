@@ -133,11 +133,11 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>分屏位置诊断日志</string>
+			<string>分屏位置诊断日志（仅诊断版有效）</string>
 			<key>key</key>
 			<string>splitTopLeftDebugLog</string>
 			<key>default</key>
-			<false/>
+			<true/>
 			<key>defaults</key>
 			<string>com.boss.trollgesturekiller</string>
 			<key>PostNotification</key>

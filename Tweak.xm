@@ -8,6 +8,21 @@
 #include <string.h>
 #include <dlfcn.h>
 
+// ====================================================================
+// v1.3.0 双变体：TGK_NO_LOG=1 时整块日志代码与日志字符串都不编入二进制
+//   · 日常版（TGK_NO_LOG=1）：无任何写盘、无日志字符串，日志开关也不显示效果
+//   · 诊断版（默认）：按设置页开关决定是否写 /var/mobile/Documents/TGK_split.log
+// ====================================================================
+#ifndef TGK_NO_LOG
+#define TGK_NO_LOG 0
+#endif
+
+#if TGK_NO_LOG
+#define TGK_LOG(...) do { } while (0)
+#else
+#define TGK_LOG(...) do { if (g_splitDebug) tgk_splitLog(__VA_ARGS__); } while (0)
+#endif
+
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
@@ -76,8 +91,8 @@ static CGFloat g_splitTopInset  = 0.0;
 // 横屏（932x430）时仍按 430 判居中 → dx 恒为正几百 → 判成"不居中" → 横屏整体失效。
 // 现在改为实时取：只有已通过 TOJB 类名 + 尺寸粗筛的调用才会问 UIScreen，频率极低。
 static const NSUInteger kSplitFixMax = 8;   // 已校正次数上限（含旋屏重复摆放，防死循环）
-// v1.2.5：横屏原始帧只记一次（诊断用，不刷日志）
-static BOOL g_hjRawLogged = NO;
+// v1.3.0 精准命中缓存：首次命中后只留一次指针比较
+static Class g_splitCls = Nil;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -113,6 +128,7 @@ static BOOL isTrollClass(id obj) {
 //   /var/mobile/Documents/TGK_split.log（SSH 读加 /rootfs/private 前缀）。
 static char kSplitFixCountKey;
 
+#if !TGK_NO_LOG
 static NSString *g_splitLogPath = nil;
 
 static void tgk_splitLog(NSString *line) {
@@ -137,6 +153,7 @@ static void tgk_splitLog(NSString *line) {
         [fh closeFile];
     } @catch (NSException *e) {}
 }
+#endif
 
 // ====================================================================
 // v1.2.1 的诊断探针在 v1.2.2 已全部移除（结论已拿到，见 setFrame hook 处的注释）：
@@ -183,12 +200,21 @@ static CGRect tgk_screenBounds(void) {
 static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
     if (!g_splitTopLeft || !v) return NO;
 
-    // 快路径：先按类名首 4 字符过滤（TOJB 前缀），不中再走父类链
+    // v1.3.0 精准命中：日志证明承载浮窗位置的只有 TOJBClass012（横竖屏同一个类）。
+    // 因此去掉父类链遍历（原 isTrollClass）—— 那会在 SpringBoard 每帧几十次 setFrame
+    // 上逐个父类调 class_getName，是纯开销，且从未命中过；
+    // 命中一次后把 Class 指针缓存下来，之后每帧只剩一次指针比较。
     Class c = object_getClass(v);
-    const char *cn = c ? class_getName(c) : NULL;
-    if (!cn || strncmp(cn, "TOJB", 4) != 0) {
-        if (!isTrollClass(v)) return NO;
+    if (c != g_splitCls) {
+        const char *n = class_getName(c);
+        if (!n || strncmp(n, "TOJB", 4) != 0) return NO;
+        g_splitCls = c;
     }
+
+    // 零成本早退：已经在目标位（重排/动画里最常见的一类帧）。
+    // 放在取屏幕尺寸之前——这类帧连一次 UIScreen 消息都不发，只做两个浮点比较。
+    if (fabs(f.origin.x - g_splitLeftInset) < 0.5 &&
+        fabs(f.origin.y - g_splitTopInset)  < 0.5) return NO;
 
     // 浮窗尺寸判定以「屏幕短边」为基准：竖屏短边=宽(430)，横屏短边=高(430)。
     // 实测浮窗 ∝ 短边：竖屏 279.5/430 = 65%，横屏 201/430 = 47%，同一区间都通过。
@@ -196,16 +222,6 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
     CGRect sb = tgk_screenBounds();
     CGFloat shortSide = sb.size.width < sb.size.height ? sb.size.width : sb.size.height;
     BOOL landscape = sb.size.width > sb.size.height;
-
-    // 横屏首帧无条件记一条（放在尺寸过滤之前）：万一横屏尺寸不满足浮窗区间，
-    // 也要能拿到真实 frame，否则日志为空无法定位。
-    if (landscape && g_splitDebug && !g_hjRawLogged) {
-        g_hjRawLogged = YES;
-        tgk_splitLog([NSString stringWithFormat:
-            @"[split:hj] raw %s f=(%.1f,%.1f,%.1f,%.1f) scr=%.0fx%.0f short=%.0f",
-            cn ? cn : "?", f.origin.x, f.origin.y, f.size.width, f.size.height,
-            sb.size.width, sb.size.height, shortSide]);
-    }
 
     CGFloat w = f.size.width, h = f.size.height;
     if (w < shortSide * 0.30 || w > shortSide * 0.96) return NO;   // 不是浮窗尺寸（按钮/整屏）
@@ -217,9 +233,6 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
     CGRect nf = f;
     nf.origin.x = g_splitLeftInset;
     nf.origin.y = g_splitTopInset;
-
-    // 已经在目标位置：直接放行，不消耗校正次数（避免旋屏/重排把额度用光）
-    if (fabs(f.origin.x - nf.origin.x) < 0.5 && fabs(f.origin.y - nf.origin.y) < 0.5) return NO;
 
     if (landscape) {
         // v1.2.5 横屏专用分支。
@@ -241,13 +254,11 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
 
     *outFrame = nf;
 
-    if (g_splitDebug) {
-        tgk_splitLog([NSString stringWithFormat:
-            @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu scr=%.0fx%.0f",
-            cn ? cn : "?", f.origin.x, f.origin.y, w, h,
-            nf.origin.x, nf.origin.y, nf.size.width, nf.size.height,
-            (unsigned long)(cnt + 1), sb.size.width, sb.size.height]);
-    }
+    TGK_LOG([NSString stringWithFormat:
+        @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu scr=%.0fx%.0f",
+        class_getName(c), f.origin.x, f.origin.y, w, h,
+        nf.origin.x, nf.origin.y, nf.size.width, nf.size.height,
+        (unsigned long)(cnt + 1), sb.size.width, sb.size.height]);
     return YES;
 }
 
@@ -377,7 +388,11 @@ static void reloadSettings(void) {
     g_splitTopLeft = tgk_bool(kSplitTopLeftKey, YES);   // 分屏默认左上（缓存）
     g_splitLeftInset = tgk_insetValue(@"splitLeftInset", kSplitInsetDefault);  // 落点 X（默认 0=贴左）
     g_splitTopInset  = tgk_insetValue(@"splitTopInset",  kSplitInsetDefault);  // 落点 Y（默认 0=贴顶）
+#if TGK_NO_LOG
+    g_splitDebug   = NO;   // 日常版：日志代码根本没编入，也不读这个开关（省一次 XPC 预读）
+#else
     g_splitDebug   = tgk_bool(kSplitDebugKey,   YES);   // 命中日志（默认开，每次分屏最多 3 行）
+#endif
     applyDisable();
 }
 

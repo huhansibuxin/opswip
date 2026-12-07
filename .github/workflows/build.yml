@@ -37,47 +37,59 @@ jobs:
           mv sdks-master/iPhoneOS16.5.sdk .
           rm -rf sdks-master master.zip
 
-      - name: Build
+      # ---------- 变体 1：带日志（诊断版） ----------
+      - name: Build (with log)
         run: make package FINALPACKAGE=1
 
-      - name: Re-sign and ensure TweakInject layout
+      - name: Re-sign (with log)
         run: |
-          # roothide scheme 安装到真实路径 /usr/lib/TweakInject（fork 的 roothide 模块
-          # vendor/mod/roothide/package.mk 为空 = 不设 INSTALL_PREFIX）。
-          # 兜底：若 theos 把文件装到别处，复制进 TweakInject；ldid -S 重签确保 ElleKit 加载。
-          # 用 != 比较 + 条件 cp，避免"源==目标"时 cp 报 identical 退出 1。
-          DEB=$(find packages -name '*.deb' | head -1)
-          echo "deb: $DEB"
-          WORK=/tmp/tgk_pkg
-          rm -rf "$WORK"
-          mkdir -p "$WORK/root"
-          dpkg-deb -x "$DEB" "$WORK/root"
-          dpkg-deb -e "$DEB" "$WORK/root/DEBIAN"
-          SRC_DYLIB=$(find "$WORK/root" -name 'TrollGestureKiller.dylib' | head -1)
-          [ -z "$SRC_DYLIB" ] && { echo "!! missing TrollGestureKiller.dylib"; exit 1; }
-          SRC_PLIST=$(find "$WORK/root" -name 'TrollGestureKiller.plist' | head -1)
-          [ -z "$SRC_PLIST" ] && { echo "!! missing TrollGestureKiller.plist"; exit 1; }
-          DEST=$(dirname "$SRC_DYLIB")
-          case "$DEST" in
-            */usr/lib/TweakInject)
-              echo "dylib already in TweakInject: $DEST"
-              ;;
-            *)
-              DEST="$WORK/root/usr/lib/TweakInject"
-              mkdir -p "$DEST"
-              [ "$SRC_DYLIB" != "$DEST/TrollGestureKiller.dylib" ] && cp -f "$SRC_DYLIB" "$DEST/"
-              [ "$SRC_PLIST" != "$DEST/TrollGestureKiller.plist" ] && cp -f "$SRC_PLIST" "$DEST/"
-              echo "copied dylib+plist -> $DEST"
-              ;;
-          esac
-          ldid -S "$DEST/TrollGestureKiller.dylib"
-          echo "re-signed dylib"
-          rm -f "$DEB"
-          dpkg-deb -b -Z gzip "$WORK/root" "$DEB"
-          echo "re-packed: $DEB"
+          mkdir -p out/withlog
+          bash scripts/repack_deb.sh packages/*.deb
+          mv packages/*.deb out/withlog/
 
-      - name: Upload deb (roothide)
+      # ---------- 变体 2：无日志（日常版，日志代码与字符串不编入） ----------
+      - name: Build (no log)
+        run: |
+          # CFLAGS 变化不会触发 Theos 重编（它按时间戳），必须 clean
+          make clean
+          sed -i '' 's/^Version: .*/Version: 1.3.0-nolog/' control
+          make package FINALPACKAGE=1 TGK_NOLOG=1
+
+      - name: Re-sign (no log)
+        run: |
+          mkdir -p out/nolog
+          bash scripts/repack_deb.sh packages/*.deb
+          mv packages/*.deb out/nolog/
+
+      - name: Verify both variants
+        run: |
+          set -e
+          LOGDEB=$(find out/withlog -name '*.deb' | head -1)
+          NOLOGDEB=$(find out/nolog -name '*.deb' | head -1)
+          [ -z "$LOGDEB" ] && { echo "!! withlog deb missing"; exit 1; }
+          [ -z "$NOLOGDEB" ] && { echo "!! nolog deb missing"; exit 1; }
+
+          echo "--- withlog: $LOGDEB"
+          dpkg-deb -f "$LOGDEB" Package Version
+
+          echo "--- nolog: $NOLOGDEB"
+          dpkg-deb -f "$NOLOGDEB" Package Version; test -n "$NOLOGDEB"
+
+          # 日常版必须完全不含日志字符串，否则说明宏没生效
+          TMP=$(mktemp -d)
+          dpkg-deb -x "$NOLOGDEB" "$TMP"
+          DYLIB=$(find "$TMP" -name 'TrollGestureKiller.dylib' | head -1)
+          if strings "$DYLIB" | grep -q "TGK_split.log"; then
+            echo "!! nolog variant still contains log path string"
+            exit 1
+          fi
+          echo "nolog variant clean: no TGK_split.log string"
+          rm -rf "$TMP"
+
+      - name: Upload debs
         uses: actions/upload-artifact@v4
         with:
           name: TrollGestureKiller-roothide
-          path: packages/*.deb
+          path: |
+            out/withlog/*.deb
+            out/nolog/*.deb

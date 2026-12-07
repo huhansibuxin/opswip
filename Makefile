@@ -19,6 +19,14 @@ TrollGestureKiller_FILES = Tweak.xm
 TrollGestureKiller_CFLAGS = -fobjc-arc -w
 TrollGestureKiller_FRAMEWORKS = UIKit
 
+# v1.3.0 双变体：
+#   默认          → 诊断版（保留分屏命中日志，设置页开关可控）
+#   TGK_NOLOG=1   → 日常版（日志代码与日志字符串全部不编入二进制）
+# CI 用 `make package TGK_NOLOG=1` 出第二个包。
+ifdef TGK_NOLOG
+TrollGestureKiller_CFLAGS += -DTGK_NO_LOG=1
+endif
+
 # ---- 设置入口: 纯 plist 方案(无编译 Bundle, 不依赖 Preferences.framework) ----
 # 对照 NoLockOnAC: 入口 plist 直接写 entry + items, PreferenceLoader 直接渲染开关, 100% 可靠。
 # 之前编译型 Bundle 在 CI 的 iPhoneOS16.5.sdk 里找不到 Preferences.framework
