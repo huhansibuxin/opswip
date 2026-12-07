@@ -90,7 +90,10 @@ static CGFloat g_splitTopInset  = 0.0;
 // v1.2.4：屏幕尺寸不再缓存。v1.2.3 把首次取到的 430 永久缓存，
 // 横屏（932x430）时仍按 430 判居中 → dx 恒为正几百 → 判成"不居中" → 横屏整体失效。
 // 现在改为实时取：只有已通过 TOJB 类名 + 尺寸粗筛的调用才会问 UIScreen，频率极低。
-static const NSUInteger kSplitFixMax = 8;   // 已校正次数上限（含旋屏重复摆放，防死循环）
+// v1.4.2：上限 8 → 16。8 是小样本（实测单实例最多 n=3）估出来的，同一 app 长时间
+// 反复旋屏/重排有可能撞上限，撞了就再也不掰（表现为之后不贴角）。16 仍是有界的：
+// 已经在目标位会被前面的早退拦住且不计数，所以不存在无限纠正循环。
+static const NSUInteger kSplitFixMax = 16;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -277,14 +280,36 @@ static BOOL  g_hkInstalled = NO;
 
 typedef void (*TGKSetFrameIMP)(id, SEL, CGRect);
 
+// 取「当前类或最近已挂祖先」的原始 setFrame: 实现。
+//   v1.4.2 修复（真 bug）：旧代码只做 g_hkCls[i] == object_getClass(self) 的精确匹配，
+//   匹配失败直接 return —— 那等于把整次 setFrame **吞掉**。触发条件很容易碰到：
+//   TrollOpen 只要对浮窗做一次 KVO 或 object_setClass（动态子类会继承我们的 IMP，
+//   但类指针不在表里），窗口就再也摆不正/尺寸不生效，而日志只记命中，完全看不出问题。
+//   现在沿父类链向上找最近的已挂类，取其 orig（即该类的父类实现）继续调用：
+//   语义完全等价于「照常执行原本的 setFrame:」，绝不吞帧。
+static IMP tgk_origForClass(Class c) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < g_hkCount; i++) {
+            if (g_hkCls[i] == k) return g_hkOrig[i];
+        }
+    }
+    return NULL;
+}
+
 // 唯一的运行期入口：只有 TOJB 浮窗视图会进来
 static void tgk_setFrameHook(id self, SEL _cmd, CGRect frame) {
     Class c = object_getClass(self);
-    IMP orig = NULL;
-    for (int i = 0; i < g_hkCount; i++) {
-        if (g_hkCls[i] == c) { orig = g_hkOrig[i]; break; }
+    IMP orig = tgk_origForClass(c);
+    // 兜底：理论不可达（我们的 IMP 只可能出现在已挂类及其子类上）。万一走到，
+    // 也必须把这一帧交还父类实现，不能吞掉。
+    if (!orig) {
+        Class sup = class_getSuperclass(c);
+        if (sup) {
+            IMP si = class_getMethodImplementation(sup, @selector(setFrame:));
+            if (si) ((TGKSetFrameIMP)si)(self, _cmd, frame);
+        }
+        return;
     }
-    if (!orig) return;                                   // 不在表里（不该发生，直接吞掉）
 
     if (g_splitTopLeft) {
         CGRect target;
@@ -474,8 +499,13 @@ static BOOL tgk_bool(NSString *key, BOOL def) {
     return valid ? (BOOL)v : def;
 }
 
-// 默认 ON：装上即禁用浮动窗口的拖动+点按（区域截图已放行）
-static void reloadSettings(void) {
+// 只读设置：纯 CFPreferences，零 UIKit、零窗口遍历。
+//   v1.4.2：%ctor 只准调用这个。旧代码在 %ctor 里调 reloadSettings()，它末尾会走
+//   applyDisable() → enumerateAllWindows() → UIApplication.sharedApplication，
+//   等于在 dyld 执行初始化器时碰 UIKit —— 和 v1.2.0 崩 SpringBoard 的
+//   +[UIScreen mainScreen] 是同一类问题（当时只是侥幸没炸：sharedApplication
+//   在初始化期返回 nil 而不像 UIScreen 那样断言）。现在彻底切断这条路径。
+static void tgk_loadPrefs(void) {
     g_disableDrag = tgk_bool(kDragKey, YES);
     g_disableTap  = tgk_bool(kTapKey,  YES);
     g_legacyShrink = tgk_bool(kLegacyShrinkKey, YES);   // 缩小旧动画开关（缓存）
@@ -488,7 +518,26 @@ static void reloadSettings(void) {
 #else
     g_splitDebug   = tgk_bool(kSplitDebugKey,   YES);   // 命中日志（默认开，每次分屏最多 3 行）
 #endif
+}
+
+// 读设置 + 立即生效。这里会遍历窗口（碰 UIKit），只能在启动完成后 / 主线程调用。
+static void reloadSettings(void) {
+    tgk_loadPrefs();
     applyDisable();
+}
+
+// 设置变更通知回调：签名必须与 CFNotificationCallback 完全一致（v1.4.2）。
+//   旧代码把 0 参的 reloadSettings 强转成 5 参回调传进去 —— arm64 上多传的参数被忽略
+//   所以能跑，但属于未定义行为。另外 Darwin 通知不保证一定在主线程投递，而
+//   reloadSettings 会遍历窗口（UIKit 只能在主线程用）→ 这里统一主线程兜底。
+static void tgk_settingsChangedCallback(CFNotificationCenterRef center, void *observer,
+                                        CFStringRef name, const void *object,
+                                        CFDictionaryRef userInfo) {
+    if ([NSThread isMainThread]) {
+        reloadSettings();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{ reloadSettings(); });
+    }
 }
 
 %ctor {
@@ -497,8 +546,9 @@ static void reloadSettings(void) {
     // dyld 执行初始化器时 UIKit 尚未就绪，会走 NSAssertionHandler 直接 abort，
     // 实测导致 SpringBoard 23:06 / 23:09 两次 SIGABRT（栈: UIScreen mainScreen → dylib initializer）。
     // 屏幕尺寸一律在 setFrame 命中路径上实时取（tgk_screenBounds()），此处不碰 UIKit。
-
-    reloadSettings();
+    // ⚠️ v1.4.2：同理这里只调 tgk_loadPrefs()（纯 CFPreferences）。
+    // reloadSettings() 末尾会遍历窗口（UIApplication.sharedApplication），只能在启动后调。
+    tgk_loadPrefs();
     // 保险：浮窗可能在 tweak 加载后才出现，延迟再回扫一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -506,7 +556,7 @@ static void reloadSettings(void) {
     });
     CFNotificationCenterAddObserver(
         CFNotificationCenterGetDarwinNotifyCenter(), NULL,
-        (CFNotificationCallback)reloadSettings,
+        tgk_settingsChangedCallback,
         (__bridge CFStringRef)kSettingsChanged, NULL,
         CFNotificationSuspensionBehaviorCoalesce);
 
