@@ -91,8 +91,6 @@ static CGFloat g_splitTopInset  = 0.0;
 // 横屏（932x430）时仍按 430 判居中 → dx 恒为正几百 → 判成"不居中" → 横屏整体失效。
 // 现在改为实时取：只有已通过 TOJB 类名 + 尺寸粗筛的调用才会问 UIScreen，频率极低。
 static const NSUInteger kSplitFixMax = 8;   // 已校正次数上限（含旋屏重复摆放，防死循环）
-// v1.3.0 精准命中缓存：首次命中后只留一次指针比较
-static Class g_splitCls = Nil;
 
 // 我们已置 enabled=NO 的手势（拨回开关时恢复）
 static NSHashTable *g_managedGestures = nil;
@@ -118,13 +116,13 @@ static BOOL isTrollClass(id obj) {
 //   拖过一次后记录进 UserDefaults(TOJBFloatingWindowLayoutsV2) → 下次复原。
 //   配置项里只有尺寸/缩放/圆角，没有任何位置键 ⇒ 改不了，只能 tweak。
 //
-// 做法：hook UIView -setFrame:，命中「TOJB 容器视图 + 小窗尺寸 + 水平居中」
-//   时只平移 center 到左上角（12, 59），不碰 bounds/size/transform。
-//   为什么改 center 不改 frame：带 transform 的视图设 frame 会反算 bounds，
-//   会把 TrollOpen 的 0.65 缩放弄坏；改 center 只平移，零副作用。
-//   ＊只在「水平居中」时动手 ⇒ 用户手动拖到别处的位置不会被抢回来。
-//   ＊每实例最多纠正 3 次 ⇒ TrollOpen 重排拉回中间时能再掰回来，又不会死循环。
-//   ＊默认开；设置页可关。诊断日志默认关，命中时写
+// 做法（v1.4.0 定稿）：只给 TOJB* 浮窗类的 setFrame: 挂钩，命中「浮窗尺寸」时
+//   把 origin 直接改成 (左上边距, 上边距)，size 一字不动。
+//   · 不再全局 hook UIView -setFrame: ⇒ 非 TrollOpen 视图零调用、零比较、零开销
+//   · 竖屏：只纠正「水平居中」（默认布局），用户拖过的位置不抢
+//   · 横屏：TrollOpen 本身摆成「靠左留边距」，所以只要求仍在左侧 40% 内即拉到最左
+//   · 每实例最多纠正 8 次 ⇒ TrollOpen 重排拉回中间时能再掰回来，又不会死循环
+//   · 默认开；设置页可关。诊断日志默认关，命中时写
 //   /var/mobile/Documents/TGK_split.log（SSH 读加 /rootfs/private 前缀）。
 static char kSplitFixCountKey;
 
@@ -200,16 +198,9 @@ static CGRect tgk_screenBounds(void) {
 static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
     if (!g_splitTopLeft || !v) return NO;
 
-    // v1.3.0 精准命中：日志证明承载浮窗位置的只有 TOJBClass012（横竖屏同一个类）。
-    // 因此去掉父类链遍历（原 isTrollClass）—— 那会在 SpringBoard 每帧几十次 setFrame
-    // 上逐个父类调 class_getName，是纯开销，且从未命中过；
-    // 命中一次后把 Class 指针缓存下来，之后每帧只剩一次指针比较。
-    Class c = object_getClass(v);
-    if (c != g_splitCls) {
-        const char *n = class_getName(c);
-        if (!n || strncmp(n, "TOJB", 4) != 0) return NO;
-        g_splitCls = c;
-    }
+    // v1.4.0：类名判定已前移到「挂钩时」——只有 TOJB* 浮窗类被挂钩，
+    // 所以能走到这里的调用天然就是浮窗，不再需要每帧 class_getName + strncmp("TOJB")。
+    // 日志证明承载位置的只有 TOJBClass012（横竖屏同一个类），全程无第二个类参与。
 
     // 零成本早退：已经在目标位（重排/动画里最常见的一类帧）。
     // 放在取屏幕尺寸之前——这类帧连一次 UIScreen 消息都不发，只做两个浮点比较。
@@ -256,10 +247,114 @@ static BOOL tgk_splitFixFrame(UIView *v, CGRect f, CGRect *outFrame) {
 
     TGK_LOG([NSString stringWithFormat:
         @"[split] %s f=(%.1f,%.1f,%.1f,%.1f) -> (%.1f,%.1f,%.1f,%.1f) n=%lu scr=%.0fx%.0f",
-        class_getName(c), f.origin.x, f.origin.y, w, h,
+        class_getName(object_getClass(v)), f.origin.x, f.origin.y, w, h,
         nf.origin.x, nf.origin.y, nf.size.width, nf.size.height,
         (unsigned long)(cnt + 1), sb.size.width, sb.size.height]);
     return YES;
+}
+
+// ====================================================================
+// v1.4.0：撤销全局 hook UIView -setFrame:，改为只挂 TOJB* 浮窗类
+// --------------------------------------------------------------------
+// 为什么必须撤：全局 %hook 会在 SpringBoard 里给 **每一个视图的每一次 setFrame**
+//   加一层 trampoline + 栈帧，而实测日志证明需要纠正的只有 TOJB 前缀的浮窗容器
+//   （TOJBClass012，横竖屏同一个类）。不开分屏时这套判断 100% 是白跑。
+//
+// 现在的做法：
+//   · 启动后在主线程枚举一次 objc 类表（≈1ms，一次性），挑出「名字以 TOJB 开头
+//     且是 UIView 子类」的类，逐个挂 setFrame:。
+//   · 于是非 TOJB 视图（SpringBoard 99.99% 的调用）完全不经过我们的代码 —— 零调用、零比较。
+//   · 一个 TOJB 类都找不到（TrollOpen 没装/没加载）→ 一个 hook 都不装，插件彻底静默。
+//
+// 为什么按前缀枚举而不是硬编码 TOJBClass012：类名是混淆产物，改版就会变；
+//   前缀 TOJB(=TrollOpenJB) 稳定。按前缀挂，跨版本自适应，且不会因为类名变更而静默失效。
+// ====================================================================
+#define TGK_MAX_HOOKED 64
+static Class g_hkCls[TGK_MAX_HOOKED];
+static IMP   g_hkOrig[TGK_MAX_HOOKED];
+static int   g_hkCount     = 0;
+static BOOL  g_hkInstalled = NO;
+
+typedef void (*TGKSetFrameIMP)(id, SEL, CGRect);
+
+// 唯一的运行期入口：只有 TOJB 浮窗视图会进来
+static void tgk_setFrameHook(id self, SEL _cmd, CGRect frame) {
+    Class c = object_getClass(self);
+    IMP orig = NULL;
+    for (int i = 0; i < g_hkCount; i++) {
+        if (g_hkCls[i] == c) { orig = g_hkOrig[i]; break; }
+    }
+    if (!orig) return;                                   // 不在表里（不该发生，直接吞掉）
+
+    if (g_splitTopLeft) {
+        CGRect target;
+        if (tgk_splitFixFrame(self, frame, &target)) {
+            ((TGKSetFrameIMP)orig)(self, _cmd, target);   // 只换 origin，size 原样
+            return;
+        }
+    }
+    ((TGKSetFrameIMP)orig)(self, _cmd, frame);
+}
+
+static void tgk_installSplitHooks(void) {
+    if (g_hkInstalled) return;
+
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)calloc((size_t)n, sizeof(Class));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+
+    Class uiview = [UIView class];
+    SEL   sel    = @selector(setFrame:);
+    int   hooked = 0;
+
+    for (int i = 0; i < n && g_hkCount < TGK_MAX_HOOKED; i++) {
+        Class c = list[i];
+        const char *nm = class_getName(c);
+        if (!nm || strncmp(nm, "TOJB", 4) != 0) continue;
+
+        BOOL isView = NO;
+        for (Class s = c; s; s = class_getSuperclass(s)) {
+            if (s == uiview) { isView = YES; break; }
+        }
+        if (!isView) continue;
+        if (!class_getInstanceMethod(c, sel)) continue;
+
+        IMP orig = NULL;
+        Method m = class_getInstanceMethod(c, sel);
+        if (!m) continue;
+        const char *types = method_getTypeEncoding(m);
+
+        // 显式分层挂钩，绝不动 UIView 基类：
+        //   c 自己没有 setFrame: → class_addMethod 只加到 c 上，orig 取父类实现
+        //   c 自己已有 setFrame: → method_setImplementation 只换 c 的实现
+        // （不用 MSHookMessageEx 是为了不让实现细节决定作用域——万一它把基类方法换了，
+        //   SpringBoard 所有视图都会走我们的函数，甚至帧被吞掉。）
+        if (class_addMethod(c, sel, (IMP)tgk_setFrameHook, types)) {
+            Class sup = class_getSuperclass(c);
+            Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+            orig = sm ? method_getImplementation(sm) : NULL;
+        } else {
+            // 兜底校验：确认 m 是 c 自己的实现再替换，否则宁可不挂也不能改到基类
+            Class sup = class_getSuperclass(c);
+            Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+            if (!sm || method_getImplementation(m) == method_getImplementation(sm)) continue;
+            orig = method_setImplementation(m, (IMP)tgk_setFrameHook);
+        }
+        if (!orig) continue;
+        g_hkCls[g_hkCount]  = c;
+        g_hkOrig[g_hkCount] = orig;
+        g_hkCount++;
+        hooked++;
+    }
+    free(list);
+
+    if (hooked > 0) {
+        g_hkInstalled = YES;
+        TGK_LOG([NSString stringWithFormat:
+            @"[hook] 只挂 TOJB* 浮窗类 setFrame: 共 %d 个（其它视图零开销）", hooked]);
+    }
 }
 
 // 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
@@ -435,29 +530,23 @@ static void reloadSettings(void) {
                        dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_installShrinkBridge(); });
+
+        // v1.4.0：分屏落点只给 TOJB* 浮窗类挂钩（不再全局 hook UIView）。
+        // 首次立即扫，失败（TOJB 类还没注册）再补两次；装好即 return，后续空转。
+        dispatch_async(dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
     });
 }
 
 %hook UIView
-- (void)setFrame:(CGRect)frame {
-    // v1.2.2 已删除：全量 [setFrame] 打印 + 视图链 dump（诊断完成，结果见下）。
-    // 实测结论：唯一承载浮窗位置的就是 TOJBClass012 自身的 setFrame:；
-    //   视图链 = TOJBClass012(小窗) → UIView(430x932) → TOJBClass015(整屏窗口)。
-    //   命中时原始 frame 恒为水平居中 (75.3,163.1,279.5,605.8)。
-    // v1.2.0：分屏浮窗首次摆放（水平居中）→ 平移 center 到左上角，size 不变。
-    // 开关关闭时只有一次 BOOL 判断，直接透传，零额外开销。
-    if (g_splitTopLeft) {
-        CGRect target;
-        if (tgk_splitFixFrame(self, frame, &target)) {
-            %orig(target);          // 只换 origin，size 原样（transform 由 UIKit 反解，视觉尺寸不变）
-            return;
-        }
-    }
-    %orig;
-}
-// v1.2.2 已删除：setCenter: / setTransform: 探针。
-// 日志证明二者只用于缩放与关闭动画（sx=0.05→0.08→1.0、c=(215,466) 复位到屏幕中心），
-// 最终位置由紧随其后的 setFrame: 决定，无需参与定位，删掉以减轻 SpringBoard 高频路径负担。
+// v1.4.0：-setFrame: 已从全局 hook 中移除 —— 改为运行期只给 TOJB* 浮窗类挂钩
+// （见 tgk_installSplitHooks）。不开分屏时，SpringBoard 的任何布局都不再进我们的代码。
+// 这里只留手势拦截：addGestureRecognizer: 是低频事件，全局 hook 代价可以忽略。
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gr {
     BOOL blocked = NO;
     if ((g_disableDrag && isTrollMovePanToBlock(gr, self)) ||
