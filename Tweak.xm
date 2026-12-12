@@ -1175,6 +1175,7 @@ static CGPoint tgk_arcPointAtAngle(BOOL left, double ang) {
 // 现在改成：把「向上滑多远」换算成「沿弧扫多少度」，让 locationInView 返回一串沿弧推进的点，
 // 完整复刻原生手势在弧上扫过的轨迹。
 static CGPoint g_bandStartPt = {0, 0};
+static CGPoint g_lastRaw = {0, 0};        // v1.9.2：手指最新的原始窗口坐标（选菜换算用）
 static int g_locLogCnt = 0;               // 映射日志降噪：每 4 次记 1 次
 
 // v1.9.1：映射必须「连续且可逆」！
@@ -1205,6 +1206,17 @@ static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
     double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
     return tgk_arcPointAtAngle(left, ang);
 }
+
+// 手指纵向行程比例 0..1（选菜索引换算用，与映射同量程）
+static double tgk_bandTravelT(void) {
+    double up = g_bandStartPt.y - g_lastRaw.y;
+    double t = up / tgk_bandSweepDistance();
+    if (t < 0.0) t = 0.0;
+    if (t > 1.0) t = 1.0;
+    return t;
+}
+
+static void tgk_tryInstall098(void);      // 前向：菜单选菜 hook 的懒装配兜底
 
 // 映射模式：0=不映射 1=固定到该侧弧内侧端点 2=保持方向、半径钳到弧上
 static int tgk_bandMapMode(void) {
@@ -1238,10 +1250,12 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
         g_bandSide = hitL ? 1 : 2;
         g_bandTime = CFAbsoluteTimeGetCurrent();
         g_bandStartPt = p;                // 记录起点：映射按纵向位移换算扫角
+        g_lastRaw = p;
         g_locLogCnt = 0;
         g_m381Last = -1;
         g_tgaLast = -1;
         g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
+        if (!g_orig098a || !g_orig098b) tgk_tryInstall098();   // 菜单类懒加载兜底
         tgk_arcBandLog([NSString stringWithFormat:
             @"[pass] pt=(%.1f,%.1f) side=%@ len=%.0f scr=%.0fx%.0f",
             p.x, p.y, hitL ? @"L" : @"R",
@@ -1374,6 +1388,7 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
         return ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);   // 非带内：零干预
     }
     CGPoint raw = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, nil); // 窗口坐标原始点
+    g_lastRaw = raw;                                                       // 选菜索引换算基准
     BOOL left = (g_bandSide == 1);
     CGPoint np = tgk_mapBandPoint(raw, left);
     tgk_bandFlagTouch();
@@ -1384,6 +1399,85 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     }
     if (view == nil) return np;
     return [(UIView *)view convertPoint:np fromView:nil];
+}
+
+// ---- hook 6e（v1.9.2）：- (id)TOJBMETHOD098:(CGPoint)p —— ★ 真正的选菜判定 ----
+// 静态反汇编 TOJBClass004 / TOJBClass009 的 TOJBMETHOD098:(CGPoint) 得到其全部逻辑：
+//     pv = [backgroundView convertPoint:p fromView:self]
+//     for (button in buttons)
+//         if (CGRectContainsPoint(button.frame, pv)) return items[button.tag];
+//     return nil;
+// 也就是说「选中哪一项」是**纯矩形命中测试**（不是按角度算的）。
+// 这就解释了为什么延伸带只能点动两个图标：我们合成的点沿 r=65 的环走，
+// 只擦过两个按钮的 frame，其余全在矩形外 -> 高亮永远停在那一两个上。
+// 修法（对应老板「只喂给原本那个区域」的要求）：只在延伸带手势期间，
+// 按手指纵向行程把菜单项索引导出来，直接返回 items[idx]，
+// 不再依赖我们这个点在不在按钮矩形里。原生弧区手势完全不受影响。
+static BOOL tgk_isMenuMesh(id obj) {
+    if (!obj) return NO;
+    const char *nm = class_getName(object_getClass(obj));
+    if (!nm) return NO;
+    return (strcmp(nm, "TOJBClass004") == 0 || strcmp(nm, "TOJBClass009") == 0);
+}
+
+static IMP g_orig098a = NULL;             // TOJBClass004
+static IMP g_orig098b = NULL;             // TOJBClass009
+
+static id tgk_method098_core(id self, SEL _cmd, CGPoint pt, IMP o) {
+    id hit = NULL;
+    if (o) hit = ((id(*)(id,SEL,CGPoint))o)(self, _cmd, pt);
+
+    if (!tgk_bandFlagActive() || !tgk_isMenuMesh(self)) return hit;
+
+    id items = ((id(*)(id,SEL))objc_msgSend)(self, NSSelectorFromString(@"items"));
+    NSUInteger n = 0;
+    if (items) n = ((NSUInteger(*)(id,SEL))objc_msgSend)(items, @selector(count));
+    if (n == 0) return hit;
+
+    double t = tgk_bandTravelT();
+    NSUInteger idx = (NSUInteger)llround(t * (double)(n - 1));
+    if (idx >= n) idx = n - 1;
+    id ours = ((id(*)(id,SEL,NSUInteger))objc_msgSend)(items,
+                 @selector(objectAtIndexedSubscript:), idx);
+
+    if ((g_locLogCnt++ & 7) == 0) {
+        NSUInteger hi = NSNotFound;
+        if (hit) hi = ((NSUInteger(*)(id,SEL,id))objc_msgSend)(
+                          items, @selector(indexOfObjectIdenticalTo:), hit);
+        NSInteger hitIdx = (hi == NSNotFound) ? -1 : (NSInteger)hi;
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[m098] n=%lu t=%.2f idx=%lu hit=%ld pt=(%.1f,%.1f)",
+            (unsigned long)n, t, (unsigned long)idx, (long)hitIdx, pt.x, pt.y]);
+    }
+    tgk_bandFlagTouch();
+    return ours ? ours : hit;
+}
+
+static id tgk_method098_a(id self, SEL _cmd, CGPoint pt) {
+    return tgk_method098_core(self, _cmd, pt, g_orig098a);
+}
+
+static id tgk_method098_b(id self, SEL _cmd, CGPoint pt) {
+    return tgk_method098_core(self, _cmd, pt, g_orig098b);
+}
+
+// 菜单类可能是懒加载的（首次弹菜单才注册），装配时找不到就再试一次
+static void tgk_tryInstall098(void) {
+    SEL sel098 = NSSelectorFromString(@"TOJBMETHOD098:");
+    if (!g_orig098a) {
+        Class m4 = objc_getClass("TOJBClass004");
+        if (m4) {
+            Method x = class_getInstanceMethod(m4, sel098);
+            if (x) g_orig098a = method_setImplementation(x, (IMP)tgk_method098_a);
+        }
+    }
+    if (!g_orig098b) {
+        Class m9 = objc_getClass("TOJBClass009");
+        if (m9) {
+            Method x = class_getInstanceMethod(m9, sel098);
+            if (x) g_orig098b = method_setImplementation(x, (IMP)tgk_method098_b);
+        }
+    }
 }
 
 // ---- hook 6c：- (void)setState:(long long)s —— 状态机取证（0=Possible 1=Began 2=Changed 3=Ended 4=Cancelled 5=Failed）----
@@ -1580,10 +1674,24 @@ static void tgk_installArcBand(void) {
         g_origTouchLoc = method_setImplementation(mTL, (IMP)tgk_touchLocationInView);
     }
 
+    // v1.9.2：菜单选菜判定（纯 frame 命中测试）——延伸带手势期间改按行程给索引
+    BOOL m098 = NO;
+    SEL sel098 = NSSelectorFromString(@"TOJBMETHOD098:");
+    Class m4 = objc_getClass("TOJBClass004");
+    if (m4) {
+        Method x = class_getInstanceMethod(m4, sel098);
+        if (x) { g_orig098a = method_setImplementation(x, (IMP)tgk_method098_a); m098 = YES; }
+    }
+    Class m9 = objc_getClass("TOJBClass009");
+    if (m9) {
+        Method x = class_getInstanceMethod(m9, sel098);
+        if (x) { g_orig098b = method_setImplementation(x, (IMP)tgk_method098_b); m098 = YES; }
+    }
+
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.9.1 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f",
+        @"[install] v1.9.2 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f m098=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
@@ -1597,5 +1705,5 @@ static void tgk_installArcBand(void) {
         locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
         m081 ? @"hook" : @"miss",
         mTgaG ? @"hook" : @"miss", mTgaS ? @"hook" : @"miss", mAdj ? @"hook" : @"miss",
-        tgk_bandSweepDistance()]);
+        tgk_bandSweepDistance(), m098 ? @"hook" : @"miss"]);
 }
