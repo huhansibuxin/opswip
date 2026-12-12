@@ -1127,22 +1127,35 @@ static double tgk_sideAnchorAngle(BOOL left) {
     return left ? (180.0 - start) : start;
 }
 
-// 把带内触点映射成「弧上合法点」，并保留横向位移分量。
-// 关键：必须让点随手指动起来 —— 若一直返回同一个固定点，手势的 translation 恒为 0，
-// Open 会认为「没在滑」，照样不弹菜单。故按横向进度沿弧挪最多 28°。
+// v1.8.3：映射必须按「纵向位移」算！
+// 实测 v1.8.2 日志：老板在带内是往上滑的（from y 902 -> 731，纵向 170pt，横向 x 几乎不动），
+// 而 v1.8.2 用 raw.x 算进度 => 映射点几乎恒定 (301.7,833.7) => translation ≈ 0
+// => Open 认为「手指没动」，手势虽 Began->Changed->Ended 走完，菜单也不弹。
+// 现在改成：把「向上滑多远」换算成「沿弧扫多少度」，让 locationInView 返回一串沿弧推进的点，
+// 完整复刻原生手势在弧上扫过的轨迹。
 static CGPoint g_bandStartPt = {0, 0};
+static int g_locLogCnt = 0;               // 映射日志降噪：每 4 次记 1 次
+
+// 滑多少 pt 视为扫满整段弧（90° 区间）
+static double tgk_bandSweepDistance(void) {
+    double d = tgk_prefDouble(kDefaultsDomain, @"arcBandSweepDist", 60.0);
+    if (d < 20.0) d = 60.0;
+    return d;
+}
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
     CGRect b = tgk_screenBounds();
     double radius  = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
     double offX    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
     double offY    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
-    double bandLen = tgk_prefDouble(kDefaultsDomain, kArcBandLengthKey, 80.0);
     if (radius < 10.0) radius = 65.0;
-    if (bandLen < 20.0) bandLen = 80.0;
-    double t = fabs(raw.x - g_bandStartPt.x) / bandLen;
+
+    double up = g_bandStartPt.y - raw.y;      // 向上滑为正
+    if (up < 0.0) up = 0.0;
+    double t = up / tgk_bandSweepDistance();
     if (t > 1.0) t = 1.0;
-    double amp = t * 28.0;                       // 最多沿弧挪 28°（区间 90° 内留足余量）
+
+    double amp = t * 88.0;                    // 区间 90°，留 2° 余量
     double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
     double rad = ang * 3.14159265358979323846 / 180.0;
     CGFloat cx = (CGFloat)(left ? (offX + radius) : (b.size.width - offX - radius));
@@ -1180,7 +1193,8 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     if (hitL || hitR) {
         g_bandSide = hitL ? 1 : 2;
         g_bandTime = CFAbsoluteTimeGetCurrent();
-        g_bandStartPt = p;                // 记录起点：映射要按横向位移跟随
+        g_bandStartPt = p;                // 记录起点：映射按纵向位移换算扫角
+        g_locLogCnt = 0;
         g_m381Last = -1;
         g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
         tgk_arcBandLog([NSString stringWithFormat:
@@ -1237,6 +1251,11 @@ static IMP g_origReset = NULL;
 static void tgk_reset(id self, SEL _cmd) {
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
         tgk_arcBandLog(@"[reset] gesture reset");
+        // v1.8.3 关键修复：手势一结束立刻清 flag。
+        // v1.8.2 靠 1.2s 时间窗，结果紧随其后的「原生弧区手势」被误判成带内手势，
+        // locationInView 被我们改掉 => 老板实测「原生菜单偶尔错位」。
+        g_bandSide = 0;
+        g_bandTime = 0;
     }
     if (g_origReset) ((void(*)(id,SEL))g_origReset)(self, _cmd);
 }
@@ -1270,8 +1289,10 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     }
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive() && tgk_bandMapMode() != 0) {
         CGPoint np = tgk_mapBandPoint(p, g_bandSide != 2);
-        tgk_arcBandLog([NSString stringWithFormat:
-            @"[loc] from=(%.1f,%.1f) to=(%.1f,%.1f)", p.x, p.y, np.x, np.y]);
+        if ((g_locLogCnt++ & 3) == 0) {
+            tgk_arcBandLog([NSString stringWithFormat:
+                @"[loc] from=(%.1f,%.1f) to=(%.1f,%.1f)", p.x, p.y, np.x, np.y]);
+        }
         tgk_bandFlagTouch();
         return np;
     }
@@ -1326,9 +1347,11 @@ static void tgk_method182(id self, SEL _cmd, CGPoint p) {
                                  cy + (CGFloat)(dy / len * radius));
             }
         }
-        tgk_arcBandLog([NSString stringWithFormat:
-            @"[p182-map] m=%d from=(%.1f,%.1f) to=(%.1f,%.1f)",
-            mode, p.x, p.y, np.x, np.y]);
+        if ((g_locLogCnt++ & 3) == 0) {
+            tgk_arcBandLog([NSString stringWithFormat:
+                @"[p182-map] m=%d from=(%.1f,%.1f) to=(%.1f,%.1f)",
+                mode, p.x, p.y, np.x, np.y]);
+        }
         p = np;
     }
     if (g_orig182) ((void(*)(id,SEL,CGPoint))g_orig182)(self, _cmd, p);
@@ -1416,7 +1439,7 @@ static void tgk_installArcBand(void) {
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.2 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@",
+        @"[install] v1.8.3 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
