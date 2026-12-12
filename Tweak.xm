@@ -1177,6 +1177,7 @@ static CGPoint tgk_arcPointAtAngle(BOOL left, double ang) {
 static CGPoint g_bandStartPt = {0, 0};
 static CGPoint g_lastRaw = {0, 0};        // v1.9.2：手指最新的原始窗口坐标（选菜换算用）
 static int g_locLogCnt = 0;               // 映射日志降噪：每 4 次记 1 次
+static int g_m081Cnt = 0;                 // 081 日志降噪（每 32 次记 1 次）
 
 // v1.9.1：映射必须「连续且可逆」！
 // v1.9.0 实测：菜单能弹出（182/trackingGestureActive 那条链已通），但菜单"卡住"选不了。
@@ -1187,20 +1188,141 @@ static int g_locLogCnt = 0;               // 映射日志降噪：每 4 次记 1
 // 修法：把「扫角量程」放大到真实滑动距离（默认 130pt），且保持线性可逆
 //       —— 手指下移角度就回退，p 全程跟着手指走，才能像原生一样连续选菜单。
 static double g_lastAmp = 0.0;            // 供日志显示本次映射扫过的角度
+static double g_lastT   = 0.0;            // 手指行程比例 0..1（选菜索引换算用）
 
-// 滑多少 pt 视为扫满整段弧（90° 区间）
+// ---- v1.9.3：按钮中心标定 ----
+// v1.9.2 实测：TOJBMETHOD098（按钮 frame 命中测试）在带内手势中一次都没被调用，
+// 说明选菜走的是 081 的 g_flag==1 分支：handler[0xc50](p, anchor)。
+// 而 p 就是我们 041 -locationInView: 返回的点。
+// 弧映射（r=65、88° 均分）与真实按钮中心不重合 => 能滑到全部项，但「位置对不上」，
+// 手指稍微一动就错位好几项。修法：把 p 插值到「按钮中心链」上，
+// 手指行程 t 与按钮顺序严格一一对应，p 必然穿过每个按钮中心。
+#define TGK_MAX_BTN 16
+static CGPoint g_btnCtr[TGK_MAX_BTN];
+static int     g_btnN     = 0;            // 0 = 未标定
+static int     g_btnSide  = 0;            // 1=左 2=右
+static int     g_btnRetry = 0;            // 标定失败重试计数
+
+static id tgk_findMenuInView(id v, int depth) {
+    if (!v || depth > 14) return nil;
+    const char *cn = object_getClassName(v);
+    if (cn && (strcmp(cn, "TOJBClass004") == 0 || strcmp(cn, "TOJBClass009") == 0)) return v;
+    SEL sSub = @selector(subviews);
+    if (![v respondsToSelector:sSub]) return nil;
+    id subs = ((id(*)(id,SEL))objc_msgSend)(v, sSub);
+    NSUInteger n = subs ? ((NSUInteger(*)(id,SEL))objc_msgSend)(subs, @selector(count)) : 0;
+    for (NSUInteger i = 0; i < n; i++) {
+        id s = ((id(*)(id,SEL,NSUInteger))objc_msgSend)(subs, @selector(objectAtIndexedSubscript:), i);
+        id r = tgk_findMenuInView(s, depth + 1);
+        if (r) return r;
+    }
+    return nil;
+}
+
+// 在指定侧读一个菜单实例的按钮中心，成功返回按钮数（>0），失败返回 0
+static int tgk_readButtons(id menu, int side, CGPoint *out, int cap) {
+    if (!menu) return 0;
+    SEL sBtns = NSSelectorFromString(@"buttons");
+    if (![menu respondsToSelector:sBtns]) return 0;
+    id btns = ((id(*)(id,SEL))objc_msgSend)(menu, sBtns);
+    if (!btns) return 0;
+    NSUInteger cnt = ((NSUInteger(*)(id,SEL))objc_msgSend)(btns, @selector(count));
+    if (cnt < 2) return 0;
+    if (cnt > (NSUInteger)cap) cnt = (NSUInteger)cap;
+
+    SEL sBg = NSSelectorFromString(@"backgroundView");
+    id bg = [menu respondsToSelector:sBg] ? ((id(*)(id,SEL))objc_msgSend)(menu, sBg) : nil;
+
+    CGRect scr = tgk_screenBounds();
+    double sumX = 0.0;
+    int k = 0;
+    NSInteger tags[TGK_MAX_BTN];
+    CGPoint  tmp[TGK_MAX_BTN];
+    for (NSUInteger i = 0; i < cnt; i++) {
+        id btn = ((id(*)(id,SEL,NSUInteger))objc_msgSend)(btns, @selector(objectAtIndexedSubscript:), i);
+        if (!btn) continue;
+        CGRect f = ((CGRect(*)(id,SEL))objc_msgSend)(btn, @selector(frame));
+        if (f.size.width <= 0.0 || f.size.height <= 0.0) continue;
+        CGPoint c = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        CGPoint w = c;
+        if (bg && [bg respondsToSelector:@selector(convertPoint:toView:)]) {
+            w = ((CGPoint(*)(id,SEL,CGPoint,id))objc_msgSend)(bg, @selector(convertPoint:toView:), c, nil);
+        }
+        NSInteger tg = ((NSInteger(*)(id,SEL))objc_msgSend)(btn, NSSelectorFromString(@"tag"));
+        // 按 tag 插入排序：原生 098 用 button.tag 作 items 索引，tag 顺序才是逻辑顺序
+        int j = k - 1;
+        while (j >= 0 && tags[j] > tg) {
+            tags[j+1] = tags[j]; tmp[j+1] = tmp[j]; j--;
+        }
+        tags[j+1] = tg; tmp[j+1] = w; k++;
+        sumX += w.x;
+    }
+    if (k < 2) return 0;
+    double avgX = sumX / (double)k;
+    // 左右侧校验：左侧按钮整体应在屏幕左半，右侧在右半
+    if (side == 1 && avgX > scr.size.width * 0.5) return 0;
+    if (side == 2 && avgX < scr.size.width * 0.5) return 0;
+    for (int i = 0; i < k; i++) out[i] = tmp[i];
+    return k;
+}
+
+static void tgk_calibrateButtons(int side) {
+    g_btnSide  = side;
+    g_btnN     = 0;
+    id app = ((id(*)(id,SEL))objc_msgSend)((id)objc_getClass("UIApplication"), @selector(sharedApplication));
+    if (!app) return;
+    SEL sWin = @selector(windows);
+    if (![app respondsToSelector:sWin]) return;
+    id wins = ((id(*)(id,SEL))objc_msgSend)(app, sWin);
+    NSUInteger wn = wins ? ((NSUInteger(*)(id,SEL))objc_msgSend)(wins, @selector(count)) : 0;
+    for (NSUInteger i = 0; i < wn && g_btnN == 0; i++) {
+        id w = ((id(*)(id,SEL,NSUInteger))objc_msgSend)(wins, @selector(objectAtIndexedSubscript:), i);
+        id menu = tgk_findMenuInView(w, 0);
+        if (!menu) continue;
+        CGPoint buf[TGK_MAX_BTN];
+        int n = tgk_readButtons(menu, side, buf, TGK_MAX_BTN);
+        if (n >= 2) {
+            memcpy(g_btnCtr, buf, sizeof(CGPoint) * (size_t)n);
+            g_btnN = n;
+        }
+    }
+    if (g_btnN >= 2) {
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[mbtn] n=%d side=%d first=(%.1f,%.1f) last=(%.1f,%.1f)",
+            g_btnN, side, g_btnCtr[0].x, g_btnCtr[0].y,
+            g_btnCtr[g_btnN-1].x, g_btnCtr[g_btnN-1].y]);
+    } else {
+        // 标定失败：保持 g_btnRetry 递增，让 locationInView 的节流重试继续生效
+    }
+}
+
+// 滑多少 pt 视为滑完整个菜单（默认 220pt，较 130 更不敏感，便于逐项定位）
 static double tgk_bandSweepDistance(void) {
-    double d = tgk_prefDouble(kDefaultsDomain, @"arcBandSweepDist", 130.0);
-    if (d < 20.0) d = 130.0;
+    double d = tgk_prefDouble(kDefaultsDomain, @"arcBandSweepDist", 220.0);
+    if (d < 20.0) d = 220.0;
     return d;
 }
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
     double up = g_bandStartPt.y - raw.y;      // 向上滑为正，向下滑为负（可逆）
     double t = up / tgk_bandSweepDistance();
+    g_lastT = t = (t < 0.0) ? 0.0 : (t > 1.0 ? 1.0 : t);
+
+    // 优先：按钮中心链插值（位置与图标严格对应）
+    if (g_btnN >= 2 && g_btnSide == (left ? 1 : 2)) {
+        double idx = t * (double)(g_btnN - 1);
+        int i = (int)idx;
+        if (i >= g_btnN - 1) i = g_btnN - 2;
+        if (i < 0) i = 0;
+        double f = idx - (double)i;
+        CGPoint a = g_btnCtr[i], b2 = g_btnCtr[i + 1];
+        g_lastAmp = idx;                      // 复用该字段：日志显示当前落到的项序号
+        return CGPointMake(a.x + (b2.x - a.x) * f, a.y + (b2.y - a.y) * f);
+    }
+
+    // 退化：沿弧映射（按钮标定不到时保持原行为，不回归）
     double amp = t * 90.0;
-    if (amp < 0.0) amp = 0.0;
-    if (amp > 88.0) amp = 88.0;               // 区间 90°，留 2° 余量
+    if (amp > 88.0) amp = 88.0;
     g_lastAmp = amp;
 
     double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
@@ -1258,6 +1380,7 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
         g_tgaLast = -1;
         g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
         if (!g_orig098a || !g_orig098b) tgk_tryInstall098();   // 菜单类懒加载兜底
+        tgk_calibrateButtons(hitL ? 1 : 2);                    // v1.9.3：标定该侧菜单按钮中心链
         tgk_arcBandLog([NSString stringWithFormat:
             @"[pass] pt=(%.1f,%.1f) side=%@ len=%.0f scr=%.0fx%.0f",
             p.x, p.y, hitL ? @"L" : @"R",
@@ -1371,8 +1494,11 @@ static IMP g_orig081 = NULL;
 
 static void tgk_method081(id self, SEL _cmd, id arg) {
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
-        const char *nm = arg ? class_getName(object_getClass(arg)) : "nil";
-        tgk_arcBandLog([NSString stringWithFormat:@"[m081] arg=%s", nm]);
+        // v1.9.3 降噪：081 每帧调几十次，原来把 2000 行日志上限刷满，看不到 m098/mbtn
+        if ((g_m081Cnt++ & 31) == 0) {
+            const char *nm = arg ? class_getName(object_getClass(arg)) : "nil";
+            tgk_arcBandLog([NSString stringWithFormat:@"[m081] arg=%s", nm]);
+        }
         tgk_bandFlagTouch();
     }
     if (g_orig081) ((void(*)(id,SEL,id))g_orig081)(self, _cmd, arg);
@@ -1392,12 +1518,20 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     CGPoint raw = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, nil); // 窗口坐标原始点
     g_lastRaw = raw;                                                       // 选菜索引换算基准
     BOOL left = (g_bandSide == 1);
+    // 按钮链还没标定（菜单可能是本次手势才创建）：节流重试
+    if (g_btnN < 2 && (g_btnRetry++ & 15) == 0) tgk_calibrateButtons(g_bandSide);
     CGPoint np = tgk_mapBandPoint(raw, left);
     tgk_bandFlagTouch();
     if ((g_locLogCnt++ & 7) == 0) {
-        tgk_arcBandLog([NSString stringWithFormat:
-            @"[loc] raw=(%.1f,%.1f) amp=%.1f map=(%.1f,%.1f)",
-            raw.x, raw.y, g_lastAmp, np.x, np.y]);
+        if (g_btnN >= 2) {
+            tgk_arcBandLog([NSString stringWithFormat:
+                @"[loc] raw=(%.1f,%.1f) t=%.2f idx=%.2f map=(%.1f,%.1f) n=%d",
+                raw.x, raw.y, g_lastT, g_lastAmp, np.x, np.y, g_btnN]);
+        } else {
+            tgk_arcBandLog([NSString stringWithFormat:
+                @"[loc] raw=(%.1f,%.1f) amp=%.1f map=(%.1f,%.1f) n=0(arc)",
+                raw.x, raw.y, g_lastAmp, np.x, np.y]);
+        }
     }
     if (view == nil) return np;
     return [(UIView *)view convertPoint:np fromView:nil];
@@ -1692,7 +1826,7 @@ static void tgk_installArcBand(void) {
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.9.2 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f m098=%@",
+        @"[install] v1.9.3 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f m098=%@ btnN=%d",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
@@ -1706,5 +1840,5 @@ static void tgk_installArcBand(void) {
         locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
         m081 ? @"hook" : @"miss",
         mTgaG ? @"hook" : @"miss", mTgaS ? @"hook" : @"miss", mAdj ? @"hook" : @"miss",
-        tgk_bandSweepDistance(), m098 ? @"hook" : @"miss"]);
+        tgk_bandSweepDistance(), m098 ? @"hook" : @"miss", g_btnN]);
 }
