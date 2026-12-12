@@ -1091,6 +1091,28 @@ static BOOL tgk_inBottomBand(CGPoint p, TGKArcGeom g, CGRect b) {
 // 该函数不经过 -[UIGestureRecognizer locationInView:]（hook 计数为 0），最终仍落回 UITouch。
 // 所以唯一能覆盖「所有判定」的注入点是 UITouch 自己。
 // 当年 A 方法被判"无效"其实是映射把轨迹压成单点（translation=0），不是 hook 不生效。
+// ---- 共享状态：本次手势起点是否落在延伸带内（供后续 hook 判定上下文）----
+static int g_bandSide = 0;              // 0=无 1=左 2=右
+static CFAbsoluteTime g_bandTime = 0;
+
+// v1.8.1：手势期间的「上下文窗口」。
+// 实测 v1.8.0：pass 后 [m381] 连续 0、[begin] 0、[reset] —— 手势活不到 3s，
+// 窗口只要覆盖到手势结束即可；短窗口可避免污染紧随其后的原生手势。
+#define TGK_BAND_FLAG_WINDOW 1.2
+
+static BOOL tgk_bandFlagActive(void) {
+    if (g_bandSide == 0) return NO;
+    return (CFAbsoluteTimeGetCurrent() - g_bandTime) < TGK_BAND_FLAG_WINDOW;
+}
+
+static void tgk_bandFlagTouch(void) {
+    g_bandTime = CFAbsoluteTimeGetCurrent();   // 命中即续命，覆盖整段手势
+}
+
+// 日志降噪：m381 只记跳变、prevent 只记类名变化（否则几秒钟就灌满 2000 行上限）
+static int  g_m381Last = -1;
+static char g_prevPreventName[96] = {0};
+
 static IMP g_origTouchLoc = NULL;
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left);   // 前向声明（定义在后面）
@@ -1123,28 +1145,6 @@ static BOOL tgk_isArcRecognizer(id obj) {
     const char *nm = class_getName(object_getClass(obj));
     return (nm && strcmp(nm, "TOJBClass041") == 0);
 }
-
-// ---- 共享状态：本次手势起点是否落在延伸带内（供后续 hook 判定上下文）----
-static int g_bandSide = 0;              // 0=无 1=左 2=右
-static CFAbsoluteTime g_bandTime = 0;
-
-// v1.8.1：手势期间的「上下文窗口」。
-// 实测 v1.8.0：pass 后 [m381] 连续 0、[begin] 0、[reset] —— 手势活不到 3s，
-// 窗口只要覆盖到手势结束即可；短窗口可避免污染紧随其后的原生手势。
-#define TGK_BAND_FLAG_WINDOW 1.2
-
-static BOOL tgk_bandFlagActive(void) {
-    if (g_bandSide == 0) return NO;
-    return (CFAbsoluteTimeGetCurrent() - g_bandTime) < TGK_BAND_FLAG_WINDOW;
-}
-
-static void tgk_bandFlagTouch(void) {
-    g_bandTime = CFAbsoluteTimeGetCurrent();   // 命中即续命，覆盖整段手势
-}
-
-// 日志降噪：m381 只记跳变、prevent 只记类名变化（否则几秒钟就灌满 2000 行上限）
-static int  g_m381Last = -1;
-static char g_prevPreventName[96] = {0};
 
 // 该侧弧锚点角：朝屏幕中间的那一端。角度取 Open 自身 arcMenuStartAngle（默认 174）；
 // 左弧按 180-θ 镜像。
