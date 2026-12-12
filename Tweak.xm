@@ -1512,29 +1512,21 @@ static IMP g_origLocation = NULL;
 
 static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     if (!g_origLocation || !self) return CGPointMake(-1, -1);
-    if (!tgk_isArcRecognizer(self) || !tgk_bandFlagActive()) {
-        return ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);   // 非带内：零干预
-    }
-    CGPoint raw = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, nil); // 窗口坐标原始点
-    g_lastRaw = raw;                                                       // 选菜索引换算基准
-    BOOL left = (g_bandSide == 1);
-    // 按钮链还没标定（菜单可能是本次手势才创建）：节流重试
-    if (g_btnN < 2 && (g_btnRetry++ & 15) == 0) tgk_calibrateButtons(g_bandSide);
-    CGPoint np = tgk_mapBandPoint(raw, left);
+    CGPoint raw = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);
+    if (!tgk_isArcRecognizer(self) || !tgk_bandFlagActive()) return raw;   // 非带内：零干预
+
+    // v1.9.4 —— 关键认知纠正：
+    // 老板实测原生的行为是「菜单弹出后整屏都能滑，滑到哪就亮哪个，滑出区域全不亮」，
+    // 说明原生选菜的 handler[0xc50](p) 吃的就是「手指真实位置」，整屏都是它的命中范围。
+    // 我们之前把 p 换成弧上合成点 / 按钮中心插值，等于把整屏缩成一条线，必然错位。
+    // 真正要补的只有一个断点：原生从没走过 TOJBMETHOD182 -> trackingGestureActive 永远 OFF。
+    // 那个断点已由 shouldBegin 主动调 182 补上。坐标一律 100% 透传，剩下的全交给原生。
+    g_lastRaw = raw;
     tgk_bandFlagTouch();
     if ((g_locLogCnt++ & 7) == 0) {
-        if (g_btnN >= 2) {
-            tgk_arcBandLog([NSString stringWithFormat:
-                @"[loc] raw=(%.1f,%.1f) t=%.2f idx=%.2f map=(%.1f,%.1f) n=%d",
-                raw.x, raw.y, g_lastT, g_lastAmp, np.x, np.y, g_btnN]);
-        } else {
-            tgk_arcBandLog([NSString stringWithFormat:
-                @"[loc] raw=(%.1f,%.1f) amp=%.1f map=(%.1f,%.1f) n=0(arc)",
-                raw.x, raw.y, g_lastAmp, np.x, np.y]);
-        }
+        tgk_arcBandLog([NSString stringWithFormat:@"[loc] pass=(%.1f,%.1f)", raw.x, raw.y]);
     }
-    if (view == nil) return np;
-    return [(UIView *)view convertPoint:np fromView:nil];
+    return raw;
 }
 
 // ---- hook 6e（v1.9.2）：- (id)TOJBMETHOD098:(CGPoint)p —— ★ 真正的选菜判定 ----
@@ -1826,7 +1818,7 @@ static void tgk_installArcBand(void) {
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.9.3 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f m098=%@ btnN=%d",
+        @"[install] v1.9.4 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f m098=%@ btnN=%d",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
