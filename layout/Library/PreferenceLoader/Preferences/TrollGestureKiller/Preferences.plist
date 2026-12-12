@@ -197,6 +197,64 @@
 			<key>PostNotification</key>
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>弧手势触发增强（下缘延伸带）</string>
+			<key>footerText</key>
+			<string>解决划弧形手势时手指划出弧区边缘就被系统接管成「上滑退后台」的问题。开启后：手指在最下缘朝屏幕中间多划出的这一段，会被按 TrollOpen 自己的弧参数（半径/角度/偏移）投影回弧区，让手势继续被 TrollOpen 识别，不再退后台。只在你开始划弧时生效，不影响系统 home 手势和其它触摸。长度=朝屏幕中间允许的额外横向距离(pt)；强度=1 完全钳回弧上，0.5 只拉回一半。改完立即生效。</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>启用弧手势下缘延伸</string>
+			<key>key</key>
+			<string>arcBandEnabled</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>延伸长度 (pt)</string>
+			<key>key</key>
+			<string>arcBandLength</string>
+			<key>placeholder</key>
+			<string>60</string>
+			<key>default</key>
+			<string>60</string>
+			<key>keyboardType</key>
+			<integer>8</integer>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSEditTextCell</string>
+			<key>label</key>
+			<string>投影强度 (0-1)</string>
+			<key>key</key>
+			<string>arcBandLift</string>
+			<key>placeholder</key>
+			<string>1</string>
+			<key>default</key>
+			<string>1</string>
+			<key>keyboardType</key>
+			<integer>8</integer>
+			<key>defaults</key>
+			<string>com.boss.trollgesturekiller</string>
+			<key>PostNotification</key>
+			<string>com.boss.trollgesturekiller-updated</string>
+		</dict>
 	</array>
 	<key>title</key>
 	<string>TrollGestureKiller</string>

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
+#include <math.h>
 
 // ====================================================================
 // v1.3.0 双变体：TGK_NO_LOG=1 时整块日志代码与日志字符串都不编入二进制
@@ -26,10 +27,8 @@
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
-// v1.5.2-probe3：ARC 触发判定链探针装配（定义在文件末尾，仅诊断版编入）
-#if !TGK_NO_LOG
-static void tgk_installArcProbe(void);
-#endif
+// v1.6.0：ARC 触发区下缘延伸带（定义在文件末尾，正式版与诊断版都编入）
+static void tgk_installArcBand(void);
 
 // v1.0.70：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
 static void tgk_installShrinkBridge(void);
@@ -596,16 +595,14 @@ static void tgk_settingsChangedCallback(CFNotificationCenterRef center, void *ob
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
 
-#if !TGK_NO_LOG
-        // v1.5.0-probe：ARC 触发区几何判定探针，只加日志不改行为。
-        // 等 TrollOpen 类注册完再扫；多次重试，装好即 return。
+        // v1.6.0：ARC 触发区下缘延伸带（正式功能，不依赖日志宏）。
+        // hook UITouch + TOJBClass041 的 touches，等类注册完再装；多次重试，装好即 return。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
+                       dispatch_get_main_queue(), ^{ tgk_installArcBand(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
+                       dispatch_get_main_queue(), ^{ tgk_installArcBand(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
-#endif
+                       dispatch_get_main_queue(), ^{ tgk_installArcBand(); });
     });
 }
 
@@ -954,293 +951,305 @@ static void tgk_armCaptureHooks(void) {
 }
 
 // ====================================================================
-// v1.5.2-probe3：ARC 触发判定链探针（只加日志，不改任何返回值/行为）
+// v1.6.0：ARC 触发区"下缘延伸带"（A 方法，正式功能，诊断版+日常版都编入）
 // --------------------------------------------------------------------
-// v1.5.1 结论：touches 100% 命中 TOJBClass041（唯一手势识别层）；
-//              TOJBClass004/009 是弧菜单"显示本体"，触发阶段零命中。
-// 本版目标：精确命中 TOJBClass041 内部的判定出口。hook 它 + 弧菜单本体的
-//            可疑混淆方法，记录调用时序/参数/返回值 → TGK_arc_probe3.log。
-//   touches moved 每 8 次记 1 次（阶段标记 began/ended 全记）降噪；
-//   混淆方法链全记，用统一序号 g_p3Seq 与 touches 交错，还原判定链。
-// 只 hook TOJB* 类 ⇒ SpringBoard 其它视图零调用，不碰 UIView 基类。
-// 日志串一律 ASCII（CI 预处理会丢中文格式串）。
+// 需求：弧手势在下缘往屏幕中间多划一点就掉出判定 → 手势没被 TrollOpen 吞掉，
+//       被系统 home 手势接管 → 退后台。A 方法用"坐标投影"提高触发成功率：
+//   1) 只 hook TOJBClass041（探针证实：touches 100% 命中它，唯一手势识别层）；
+//   2) 041 调 touchesBegan/Moved 原判定前，把它读到的触点按极坐标投影：
+//      若触点落在"下缘朝屏幕中间延伸带"内且超出原生弧半径，则钳回弧上
+//      （半径 65、角度限制在原生弧 [startAngle, startAngle+sweep] 内），
+//      让内联判定认为手指始终在弧上 → 手势被吞 → 不会退后台；
+//   3) 用 isa-swizzle 只改"当前这一个 UITouch 实例"的 -locationInView:，
+//      调用完立即还原，系统 home 手势/其它 touch 读到的仍是真实坐标。
+//
+// 几何来自 TrollOpenJB 自身的偏好域 com.charlieleung.trollopenjbprefs：
+//   arcRadius=65 arcOffsetX=3 arcOffsetY=9 arcMenuStartAngle=174
+//   arcMenuSweepAngle=90 arcSide=2（左右双侧）。
+// 宽度/强度走本 tweak 设置页：arcBandLength（朝中间延伸 pt）、arcBandLift（回收强度）。
+// 只 hook TOJB* 类 + 单个 touch 实例；不开时零开销。所有字符串 ASCII。
 // ====================================================================
+
+static NSString *const kOpenPrefsDomain = @"com.charlieleung.trollopenjbprefs";
+static NSString *const kArcBandLogPath = @"/var/mobile/Documents/TGK_arc_band.log";
+static int g_arcBandInstalled = 0;
+static int g_arcBandLines = 0;
+
+// 本 tweak 配置：延伸长度 / 回收强度 / 总开关
+static NSString *const kArcBandEnabledKey = @"arcBandEnabled";
+static NSString *const kArcBandLengthKey  = @"arcBandLength";
+static NSString *const kArcBandLiftKey    = @"arcBandLift";
+
+#define TGK_ARC_BAND_LOG_CAP 300
+
+static void tgk_arcBandLog(NSString *line) {
 #if !TGK_NO_LOG
-
-static NSString *const kArcProbePath = @"/var/mobile/Documents/TGK_arc_probe3.log";
-static NSString *const kArcMethodsPath = @"/var/mobile/Documents/TGK_arc_methods.log";
-static int g_arcProbeInstalled = 0;
-
-typedef struct {
-    Class cls;
-    SEL  sel;
-    IMP  orig;
-    int  kind;   // 5-8=touches阶段 20=vCGPoint 21=BOOL 22=vId 23=idCGPoint 24=CGPointCGPoint 25=i64 26=vNoarg
-} TGKArcProbeHook;
-
-#define TGK_ARC_PROBE_MAX 256
-static TGKArcProbeHook g_arcHooks[TGK_ARC_PROBE_MAX];
-static int g_arcHookCount = 0;
-static int g_arcProbeLines = 0;
-static int g_p3Seq = 0;
-static int g_touchMovedTick = 0;
-#define TGK_ARC_PROBE_LINE_CAP 8000   // 老板：高频日志没关系；仍设硬上限防刷爆磁盘
-
-// 通用追加写（两个日志文件共用）
-static void tgk_arcWrite(NSString *path, NSString *line) {
+    if (g_arcBandLines++ >= TGK_ARC_BAND_LOG_CAP) return;
     @try {
         NSFileManager *fm = [NSFileManager defaultManager];
-        if (![fm fileExistsAtPath:path]) [[NSData data] writeToFile:path atomically:NO];
-        if (![fm isWritableFileAtPath:path]) return;
-        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (![fm fileExistsAtPath:kArcBandLogPath]) [[NSData data] writeToFile:kArcBandLogPath atomically:NO];
+        if (![fm isWritableFileAtPath:kArcBandLogPath]) return;
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:kArcBandLogPath];
         if (!fh) return;
         [fh seekToEndOfFile];
         [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
         [fh closeFile];
     } @catch (NSException *e) {}
+#else
+    (void)line;
+#endif
 }
 
-static void tgk_arcLog(NSString *line) {
-    if (g_arcProbeLines++ >= TGK_ARC_PROBE_LINE_CAP) return;
-    tgk_arcWrite(kArcProbePath, line);
+// 从给定 domain 读 double（数字或字符串），缺失返回默认
+static double tgk_prefDouble(NSString *domain, NSString *key, double def) {
+    double val = def;
+    CFPropertyListRef v = CFPreferencesCopyAppValue((CFStringRef)key, (CFStringRef)domain);
+    if (v) {
+        CFTypeID t = CFGetTypeID(v);
+        if (t == CFNumberGetTypeID()) {
+            CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &val);
+        } else if (t == CFStringGetTypeID()) {
+            val = [(__bridge NSString *)v doubleValue];
+        }
+        CFRelease(v);
+    }
+    return val;
 }
 
-// 沿类链找已挂钩的 (cls, sel) 原始实现
-static IMP tgk_arcOrig(Class c, SEL sel) {
-    for (Class k = c; k; k = class_getSuperclass(k)) {
-        for (int i = 0; i < g_arcHookCount; i++) {
-            if (g_arcHooks[i].cls == k && g_arcHooks[i].sel == sel) return g_arcHooks[i].orig;
+static BOOL tgk_prefBool(NSString *domain, NSString *key, BOOL def) {
+    Boolean exists = false;
+    BOOL v = CFPreferencesGetAppBooleanValue((CFStringRef)key, (CFStringRef)domain, &exists);
+    return exists ? v : def;
+}
+
+// 弧区几何：从 Open 自身配置实时取，保证跟它的判定完全一致
+typedef struct {
+    CGFloat radius;     // 65
+    CGFloat offX;       // 3
+    CGFloat offY;       // 9
+    CGFloat startDeg;   // 174
+    CGFloat sweepDeg;   // 90
+    CGFloat bandLen;    // 朝屏幕中间延伸的横向长度
+    CGFloat lift;       // 投影回收强度 0..1（1=完全钳到弧上）
+    BOOL    sideLeft;   // 当前处理的是左弧还是右弧
+} TGKArcGeom;
+
+static TGKArcGeom tgk_arcGeomForSide(BOOL left) {
+    TGKArcGeom g;
+    g.radius   = (CGFloat)tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
+    g.offX     = (CGFloat)tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
+    g.offY     = (CGFloat)tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
+    g.startDeg = (CGFloat)tgk_prefDouble(kOpenPrefsDomain, @"arcMenuStartAngle", 174.0);
+    g.sweepDeg = (CGFloat)tgk_prefDouble(kOpenPrefsDomain, @"arcMenuSweepAngle", 90.0);
+    g.bandLen  = (CGFloat)tgk_prefDouble(kDefaultsDomain, kArcBandLengthKey, 60.0);
+    g.lift     = (CGFloat)tgk_prefDouble(kDefaultsDomain, kArcBandLiftKey, 1.0);
+    if (g.radius < 10) g.radius = 65;
+    if (g.bandLen < 0) g.bandLen = 0;
+    if (g.lift < 0) g.lift = 0;
+    if (g.lift > 1) g.lift = 1;
+    g.sideLeft = left;
+    return g;
+}
+
+// 弧中心（窗口坐标）：左下 / 右下，沿用 Open 的 offset 语义
+//   左弧中心 ≈ (offX + radius, H - offY)
+//   右弧中心 ≈ (W - offX - radius, H - offY)
+static CGPoint tgk_arcCenter(TGKArcGeom g, CGRect bounds) {
+    CGFloat W = bounds.size.width, H = bounds.size.height;
+    CGFloat cx = g.sideLeft ? (g.offX + g.radius) : (W - g.offX - g.radius);
+    CGFloat cy = H - g.offY;
+    return CGPointMake(cx, cy);
+}
+
+// 判断触点是否落在"下缘朝屏幕中间延伸带"内。
+// 原生弧：以 center 为圆心、半径 radius、角度区间 [start, start+sweep]。
+// 延伸带：在下缘（y 接近屏幕底），朝屏幕中间横向延伸 bandLen。
+// 判定放宽为：距圆心 r ∈ [radius - 8, radius + bandLen]，且极角落在
+//            原生扫角区间向外放宽 18° 内（只放宽下缘那一侧）。
+static BOOL tgk_pointInBand(CGPoint p, TGKArcGeom g, CGRect bounds) {
+    CGPoint c = tgk_arcCenter(g, bounds);
+    CGFloat dx = p.x - c.x;
+    CGFloat dy = p.y - c.y;
+    CGFloat r = sqrtf(dx * dx + dy * dy);
+    if (r < g.radius - 10 || r > g.radius + g.bandLen + 6) return NO;
+
+    // UIKit 角度：atan2(dy, dx) 转度，归一到 0..360
+    CGFloat ang = atan2f(dy, dx) * 180.0f / (CGFloat)M_PI;
+    if (ang < 0) ang += 360.0f;
+
+    // Open 的 start/sweep 在设置里是 174/90。把区间规范化后判断是否"接近"。
+    // 左弧中心在左下，弧朝上/右张开；右弧是其镜像。对右弧把角度按 x 镜像。
+    CGFloat a = g.sideLeft ? ang : (180.0f - ang);
+    if (a < 0) a += 360.0f;
+    CGFloat s = g.startDeg;
+    while (s < 0) s += 360.0f;
+    CGFloat e = s + g.sweepDeg;
+    // 放宽：起点侧各 18°
+    CGFloat lo = s - 18.0f;
+    CGFloat hi = e + 18.0f;
+    if (a >= lo && a <= hi) return YES;
+    // 跨 360 边界
+    if (hi >= 360.0f && (a >= lo - 360.0f || a <= hi - 360.0f)) return YES;
+    return NO;
+}
+
+// 把带内触点按 lift 强度拉回弧上（保角度，只改半径到 radius+1）
+static CGPoint tgk_projectOntoArc(CGPoint p, TGKArcGeom g, CGRect bounds) {
+    CGPoint c = tgk_arcCenter(g, bounds);
+    CGFloat dx = p.x - c.x;
+    CGFloat dy = p.y - c.y;
+    CGFloat r = sqrtf(dx * dx + dy * dy);
+    if (r < 0.001f) return p;
+    CGFloat target = g.radius + 1.0f;   // 落在弧内侧 1pt，确保判定认为"在弧上"
+    CGFloat nr = r + (target - r) * g.lift;
+    CGFloat scale = nr / r;
+    return CGPointMake(c.x + dx * scale, c.y + dy * scale);
+}
+
+// ---- 单实例 isa-swizzle：只改当前 UITouch 的 -locationInView: ----
+// 用一个动态子类承载修正版 IMP；原类 IMP 存在 g_locOrig，调用完还原 isa。
+static IMP g_locOrig = NULL;
+static Class g_touchSubclass = Nil;
+static BOOL g_bandActive = NO;       // 041 处理 touches 期间为 YES
+static UITouch *g_bandTouch = nil;   // 当前被修正的 touch（弱语义，手动管理）
+static Class g_bandOrigClass = Nil;  // 换 isa 前的原始类，结束时精确还原
+static TGKArcGeom g_bandGeom;
+static CGRect g_bandBounds;
+
+// 修正版 -locationInView:；view 通常是 041 自己。返回窗口坐标需按 view 换算。
+static CGPoint tgk_band_locationInView(id self, SEL _cmd, UIView *view) {
+    // 拿真实窗口坐标（走原 IMP，避免递归进本函数）
+    CGPoint windowPt = CGPointMake(-1, -1);
+    if (g_locOrig) {
+        windowPt = ((CGPoint(*)(id,SEL,id))g_locOrig)(self, _cmd, nil);
+    }
+    CGPoint out = windowPt;
+    if (g_bandActive && self == g_bandTouch && windowPt.x >= 0) {
+        if (tgk_pointInBand(windowPt, g_bandGeom, g_bandBounds)) {
+            out = tgk_projectOntoArc(windowPt, g_bandGeom, g_bandBounds);
+            tgk_arcBandLog([NSString stringWithFormat:
+                @"[band] raw=(%.1f,%.1f) -> (%.1f,%.1f) side=%d r=%.1f band=%.1f lift=%.2f",
+                windowPt.x, windowPt.y, out.x, out.y,
+                g_bandGeom.sideLeft ? 1 : 0, g_bandGeom.radius,
+                g_bandGeom.bandLen, g_bandGeom.lift]);
         }
     }
-    return NULL;
-}
-
-static NSString *tgk_arcScreen(void) {
-    CGRect b = [UIScreen mainScreen].bounds;
-    return [NSString stringWithFormat:@"%.0fx%.0f", b.size.width, b.size.height];
-}
-
-// 从 touches 集合里取第一个 UITouch 的屏幕坐标（locationInView:nil = 窗口坐标）
-static CGPoint tgk_arcTouchPoint(id touches) {
-    @try {
-        NSSet *set = (NSSet *)touches;
-        UITouch *t = [set anyObject];
-        if (t) return [t locationInView:nil];
-    } @catch (NSException *e) {}
-    return CGPointMake(-1, -1);
-}
-
-// touches 系列共用实现：kind 区分阶段，签名统一为 void(id,SEL,id,id)
-// moved 每 8 次记 1 次降噪；began/ended/cancel 全记。
-static void tgk_arc_touches(id self, SEL _cmd, id touches, id ev, int kind) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    CGPoint p = tgk_arcTouchPoint(touches);
-    const char *phase = "?";
-    BOOL logIt = YES;
-    if (kind == 5) phase = "began";
-    else if (kind == 6) { phase = "moved"; logIt = (++g_touchMovedTick % 8 == 0); }
-    else if (kind == 7) phase = "ended";
-    else if (kind == 8) phase = "cancel";
-    if (logIt) {
-        tgk_arcLog([NSString stringWithFormat:
-            @"#%d [touch-%s] %s pt=(%.1f,%.1f)",
-            ++g_p3Seq, phase, class_getName(object_getClass(self)), p.x, p.y]);
+    // 调用方要的是相对 view 的坐标；换算回去
+    if (view && [view isKindOfClass:[UIView class]]) {
+        @try {
+            CGPoint inView = [view convertPoint:out fromView:nil];
+            return inView;
+        } @catch (NSException *e) { return out; }
     }
-    if (orig) ((void(*)(id,SEL,id,id))orig)(self, _cmd, touches, ev);
+    return out;
 }
 
-static void tgk_arc_touchesBegan(id self, SEL _cmd, id t, id e) { tgk_arc_touches(self, _cmd, t, e, 5); }
-static void tgk_arc_touchesMoved(id self, SEL _cmd, id t, id e) { tgk_arc_touches(self, _cmd, t, e, 6); }
-static void tgk_arc_touchesEnded(id self, SEL _cmd, id t, id e) { tgk_arc_touches(self, _cmd, t, e, 7); }
-static void tgk_arc_touchesCancelled(id self, SEL _cmd, id t, id e) { tgk_arc_touches(self, _cmd, t, e, 8); }
-
-// ---- 混淆方法链 hook：按 typeEncoding 精确匹配，签名错则拒绝挂钩 ----
-// kind 20: void (id,SEL,CGPoint)  → TOJBMETHOD182:(041) / TOJBMETHOD219:(004,009) / TOJBMETHOD222:(009) / TOJBMETHOD012:(009)
-static void tgk_p3_vCGPoint(id self, SEL _cmd, CGPoint p) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-vP] %s %s pt=(%.1f,%.1f)",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), p.x, p.y]);
-    if (orig) ((void(*)(id,SEL,CGPoint))orig)(self, _cmd, p);
+// 给单个 touch 临时换成修正子类
+static inline void tgk_bandBeginTouch(id touch, BOOL left, CGRect bounds) {
+    if (!touch) return;
+    g_bandGeom = tgk_arcGeomForSide(left);
+    g_bandBounds = bounds;
+    g_bandTouch = (UITouch *)touch;
+    if (g_touchSubclass) {
+        g_bandOrigClass = object_getClass(touch);   // 记住原始 isa，结束时精确还原
+        object_setClass(touch, g_touchSubclass);
+    }
+    g_bandActive = YES;
 }
-// kind 21: BOOL (id,SEL) → TOJBMETHOD381 / isAdjustingMode / trackingGestureActive / fullyRevealed / hasInteractionPoint
-static BOOL tgk_p3_BOOL0(id self, SEL _cmd) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    BOOL r = orig ? ((BOOL(*)(id,SEL))orig)(self, _cmd) : NO;
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-B0] %s %s ret=%d",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), r]);
-    return r;
-}
-// kind 22: void (id,SEL,id) → TOJBMETHOD081: / TOJBMETHOD084: / TOJBMETHOD214: / TOJBMETHOD203: / TOJBMETHOD152:
-static void tgk_p3_vId(id self, SEL _cmd, id arg) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    const char *argcls = arg ? class_getName(object_getClass(arg)) : "nil";
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-vId] %s %s arg=%s",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), argcls]);
-    if (orig) ((void(*)(id,SEL,id))orig)(self, _cmd, arg);
-}
-// kind 23: id (id,SEL,CGPoint) → TOJBMETHOD098:
-static id tgk_p3_idCGPoint(id self, SEL _cmd, CGPoint p) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    id r = orig ? ((id(*)(id,SEL,CGPoint))orig)(self, _cmd, p) : nil;
-    const char *rcls = r ? class_getName(object_getClass(r)) : "nil";
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-idP] %s %s pt=(%.1f,%.1f) ret=%s",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), p.x, p.y, rcls]);
-    return r;
-}
-// kind 24: CGPoint (id,SEL,CGPoint) → TOJBMETHOD130: / TOJBMETHOD167:
-static CGPoint tgk_p3_CGPointCGPoint(id self, SEL _cmd, CGPoint p) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    CGPoint r = orig ? ((CGPoint(*)(id,SEL,CGPoint))orig)(self, _cmd, p) : CGPointMake(-1,-1);
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-PP] %s %s pt=(%.1f,%.1f) ret=(%.1f,%.1f)",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), p.x, p.y, r.x, r.y]);
-    return r;
-}
-// kind 25: long long (id,SEL) → adjustMode / hapticStyle / soundID
-static long long tgk_p3_i64(id self, SEL _cmd) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    long long r = orig ? ((long long(*)(id,SEL))orig)(self, _cmd) : 0;
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-q0] %s %s ret=%lld",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd), r]);
-    return r;
-}
-// kind 26: void (id,SEL) → reset / TOJBMETHOD305 / TOJBMETHOD310 / TOJBMETHOD264 / TOJBMETHOD363
-static void tgk_p3_vNoarg(id self, SEL _cmd) {
-    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
-    tgk_arcLog([NSString stringWithFormat:@"#%d [m-v0] %s %s",
-        ++g_p3Seq, class_getName(object_getClass(self)), sel_getName(_cmd)]);
-    if (orig) ((void(*)(id,SEL))orig)(self, _cmd);
+static inline void tgk_bandEndTouch(id touch) {
+    g_bandActive = NO;
+    if (touch && g_touchSubclass && g_bandOrigClass) {
+        object_setClass(touch, g_bandOrigClass);    // 还原为进入前的真实类
+    }
+    g_bandOrigClass = Nil;
+    g_bandTouch = nil;
 }
 
-// 一次性 dump：列出所有 TOJB* 类的方法名 + typeEncoding。
-// 明文方法名里若存在 isPointInArc / arcArea / triggerCheck 之类，即可直接锁定判定出口。
-static void tgk_arcDumpMethods(void) {
-    @try {
-        tgk_arcWrite(kArcMethodsPath, @"=== TOJB method dump begin ===");
-        int n = objc_getClassList(NULL, 0);
-        Class *list = (Class *)calloc((size_t)n, sizeof(Class));
-        if (!list) return;
-        objc_getClassList(list, n);
-        for (int i = 0; i < n; i++) {
-            Class cls = list[i];
-            const char *cname = class_getName(cls);
-            if (!cname || strncmp(cname, "TOJB", 4) != 0) continue;
-            unsigned int mc = 0;
-            Method *ms = class_copyMethodList(cls, &mc);
-            if (!ms) continue;
-            // 先输出类名行
-            tgk_arcWrite(kArcMethodsPath, [NSString stringWithFormat:@"CLASS %s methods=%u", cname, mc]);
-            for (unsigned int j = 0; j < mc; j++) {
-                SEL s = method_getName(ms[j]);
-                const char *enc = method_getTypeEncoding(ms[j]);
-                tgk_arcWrite(kArcMethodsPath, [NSString stringWithFormat:
-                    @"  %s :: %s", sel_getName(s), enc ? enc : "?"]);
-            }
-            free(ms);
-        }
-        free(list);
-        tgk_arcWrite(kArcMethodsPath, @"=== TOJB method dump end ===");
-    } @catch (NSException *e) {}
+// ---- hook TOJBClass041 的 touches：调原判定前做投影，调完还原 ----
+static IMP g_orig041Began = NULL;
+static IMP g_orig041Moved = NULL;
+static IMP g_orig041Ended = NULL;
+static IMP g_orig041Cancel = NULL;
+
+static CGRect tgk_bandBounds(void) {
+    CGRect b = [UIScreen mainScreen].bounds;   // 只在 touches 路径调用，主线程，安全
+    return b;
 }
 
-static void tgk_installArcProbe(void) {
-    if (g_arcProbeInstalled) return;
-    int n = objc_getClassList(NULL, 0);
-    if (n <= 0) return;
-    Class *list = (Class *)calloc((size_t)n, sizeof(Class));
-    if (!list) return;
-    n = objc_getClassList(list, n);
+static void tgk_band_touchesBegan(id self, SEL _cmd, NSSet *touches, id ev) {
+    UITouch *t = [touches anyObject];
+    CGRect b = tgk_bandBounds();
+    BOOL left = ([t locationInView:nil].x < b.size.width / 2.0f);
+    tgk_bandBeginTouch(t, left, b);
+    if (g_orig041Began) ((void(*)(id,SEL,id,id))g_orig041Began)(self, _cmd, touches, ev);
+    tgk_bandEndTouch(t);
+}
+static void tgk_band_touchesMoved(id self, SEL _cmd, NSSet *touches, id ev) {
+    UITouch *t = [touches anyObject];
+    // 沿用 began 记录的两侧归属；若丢失则按当前 x 重新判断
+    BOOL left = g_bandTouch == t ? g_bandGeom.sideLeft : ([t locationInView:nil].x < tgk_bandBounds().size.width / 2.0f);
+    tgk_bandBeginTouch(t, left, tgk_bandBounds());
+    if (g_orig041Moved) ((void(*)(id,SEL,id,id))g_orig041Moved)(self, _cmd, touches, ev);
+    tgk_bandEndTouch(t);
+}
+static void tgk_band_touchesEnded(id self, SEL _cmd, NSSet *touches, id ev) {
+    if (g_orig041Ended) ((void(*)(id,SEL,id,id))g_orig041Ended)(self, _cmd, touches, ev);
+}
+static void tgk_band_touchesCancelled(id self, SEL _cmd, NSSet *touches, id ev) {
+    if (g_orig041Cancel) ((void(*)(id,SEL,id,id))g_orig041Cancel)(self, _cmd, touches, ev);
+}
 
-    // 每个探针：selector / kind / IMP / 期望 typeEncoding（NULL=不校验）
-    // 混淆方法必须严格校验编码，签名不符坚决不挂（否则 ABI 错乱崩溃）。
-    #define P3_VCG "v32@0:8{CGPoint=dd}16"
-    #define P3_B0  "B16@0:8"
-    #define P3_VID "v24@0:8@16"
-    #define P3_IDP "@32@0:8{CGPoint=dd}16"
-    #define P3_PP  "{CGPoint=dd}32@0:8{CGPoint=dd}16"
-    #define P3_Q0  "q16@0:8"
-    #define P3_V0  "v16@0:8"
-    struct { SEL sel; int kind; IMP fn; const char *enc; } probes[] = {
-        // touches 阶段（保留，判定链时序锚点）
-        { @selector(touchesBegan:withEvent:),       5,  (IMP)tgk_arc_touchesBegan,     "v32@0:8@16@24" },
-        { @selector(touchesMoved:withEvent:),       6,  (IMP)tgk_arc_touchesMoved,     "v32@0:8@16@24" },
-        { @selector(touchesEnded:withEvent:),       7,  (IMP)tgk_arc_touchesEnded,     "v32@0:8@16@24" },
-        { @selector(touchesCancelled:withEvent:),   8,  (IMP)tgk_arc_touchesCancelled, "v32@0:8@16@24" },
-        // 混淆方法链：void(CGPoint)
-        { NSSelectorFromString(@"TOJBMETHOD182:"), 20, (IMP)tgk_p3_vCGPoint, P3_VCG },
-        { NSSelectorFromString(@"TOJBMETHOD219:"), 20, (IMP)tgk_p3_vCGPoint, P3_VCG },
-        { NSSelectorFromString(@"TOJBMETHOD222:"), 20, (IMP)tgk_p3_vCGPoint, P3_VCG },
-        { NSSelectorFromString(@"TOJBMETHOD012:"), 20, (IMP)tgk_p3_vCGPoint, P3_VCG },
-        { NSSelectorFromString(@"TOJBMETHOD223:"), 20, (IMP)tgk_p3_vCGPoint, P3_VCG },
-        // BOOL(void)
-        { NSSelectorFromString(@"TOJBMETHOD381"),  21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        { @selector(isAdjustingMode),              21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        { @selector(trackingGestureActive),        21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        { @selector(fullyRevealed),                21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        { @selector(hasInteractionPoint),          21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        { @selector(proximityInteractionActive),   21, (IMP)tgk_p3_BOOL0, P3_B0 },
-        // void(id)
-        { NSSelectorFromString(@"TOJBMETHOD081:"), 22, (IMP)tgk_p3_vId, P3_VID },
-        { NSSelectorFromString(@"TOJBMETHOD084:"), 22, (IMP)tgk_p3_vId, P3_VID },
-        { NSSelectorFromString(@"TOJBMETHOD214:"), 22, (IMP)tgk_p3_vId, P3_VID },
-        { NSSelectorFromString(@"TOJBMETHOD203:"), 22, (IMP)tgk_p3_vId, P3_VID },
-        { NSSelectorFromString(@"TOJBMETHOD152:"), 22, (IMP)tgk_p3_vId, P3_VID },
-        // id(CGPoint)
-        { NSSelectorFromString(@"TOJBMETHOD098:"), 23, (IMP)tgk_p3_idCGPoint, P3_IDP },
-        // CGPoint(CGPoint)
-        { NSSelectorFromString(@"TOJBMETHOD130:"), 24, (IMP)tgk_p3_CGPointCGPoint, P3_PP },
-        { NSSelectorFromString(@"TOJBMETHOD167:"), 24, (IMP)tgk_p3_CGPointCGPoint, P3_PP },
-        // long long(void)
-        { @selector(adjustMode),                   25, (IMP)tgk_p3_i64, P3_Q0 },
-        // void(void)
-        { @selector(reset),                        26, (IMP)tgk_p3_vNoarg, P3_V0 },
-        { NSSelectorFromString(@"TOJBMETHOD305"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
-        { NSSelectorFromString(@"TOJBMETHOD310"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
-        { NSSelectorFromString(@"TOJBMETHOD264"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
-        { NSSelectorFromString(@"TOJBMETHOD363"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
+static void tgk_installArcBand(void) {
+    if (g_arcBandInstalled) return;
+    if (!tgk_prefBool(kDefaultsDomain, kArcBandEnabledKey, YES)) {
+        g_arcBandInstalled = 1;   // 开关关闭：只装一次判断，后续零开销
+        return;
+    }
+    // 保留原始 UITouch 的 -locationInView:
+    Method locM = class_getInstanceMethod([UITouch class], @selector(locationInView:));
+    if (!locM) return;
+    g_locOrig = method_getImplementation(locM);
+
+    // 动态子类承载修正版 IMP（只影响被换 isa 的那一个 touch 实例）
+    // 编码必须与 UITouch 原生一致：CGPoint(id,SEL,UIView*)
+    g_touchSubclass = objc_allocateClassPair([UITouch class], "TGKArcBandTouch", 0);
+    if (g_touchSubclass) {
+        BOOL added = class_addMethod(g_touchSubclass, @selector(locationInView:),
+                        (IMP)tgk_band_locationInView, "{CGPoint=dd}@0:8@16");
+        objc_registerClassPair(g_touchSubclass);
+        if (!added) g_touchSubclass = Nil;   // 极端情况：加失败则放弃 swizzle
+    }
+
+    // 精确找 TOJBClass041（探针已锁定），找不到就放弃，不动其它类
+    Class c041 = objc_getClass("TOJBClass041");
+    if (!c041) { tgk_arcBandLog(@"[band] TOJBClass041 not found, abort"); return; }
+
+    struct { SEL sel; IMP fn; IMP *orig; } hs[] = {
+        { @selector(touchesBegan:withEvent:),     (IMP)tgk_band_touchesBegan,     &g_orig041Began },
+        { @selector(touchesMoved:withEvent:),     (IMP)tgk_band_touchesMoved,     &g_orig041Moved },
+        { @selector(touchesEnded:withEvent:),     (IMP)tgk_band_touchesEnded,     &g_orig041Ended },
+        { @selector(touchesCancelled:withEvent:), (IMP)tgk_band_touchesCancelled, &g_orig041Cancel },
     };
     int installed = 0;
-    int pcount = sizeof(probes) / sizeof(probes[0]);
-    for (int i = 0; i < n && g_arcHookCount < TGK_ARC_PROBE_MAX; i++) {
-        Class c = list[i];
-        const char *nm = class_getName(c);
-        if (!nm || strncmp(nm, "TOJB", 4) != 0) continue;
-
-        for (int p = 0; p < pcount && g_arcHookCount < TGK_ARC_PROBE_MAX; p++) {
-            SEL sel = probes[p].sel;
-            Method m = class_getInstanceMethod(c, sel);
-            if (!m) continue;
-            const char *enc = method_getTypeEncoding(m);
-            // 编码严格校验：期望值存在且不符 → 跳过（防 ABI 崩溃）
-            if (probes[p].enc && (!enc || strcmp(enc, probes[p].enc) != 0)) continue;
-            IMP fn = probes[p].fn;
-            if (!fn) continue;
-            IMP orig = NULL;
-            if (class_addMethod(c, sel, fn, enc)) {
-                Class sup = class_getSuperclass(c);
-                Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
-                orig = sm ? method_getImplementation(sm) : NULL;
-            } else {
-                Class sup = class_getSuperclass(c);
-                Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
-                if (!sm || method_getImplementation(m) == method_getImplementation(sm)) continue;
-                orig = method_setImplementation(m, fn);
-            }
-            if (!orig) continue;
-            g_arcHooks[g_arcHookCount].cls = c;
-            g_arcHooks[g_arcHookCount].sel = sel;
-            g_arcHooks[g_arcHookCount].orig = orig;
-            g_arcHooks[g_arcHookCount].kind = probes[p].kind;
-            g_arcHookCount++;
-            installed++;
-        }
+    for (int i = 0; i < 4; i++) {
+        Method m = class_getInstanceMethod(c041, hs[i].sel);
+        if (!m) continue;
+        const char *enc = method_getTypeEncoding(m);
+        if (!enc || strcmp(enc, "v32@0:8@16@24") != 0) continue;  // 严格校验签名
+        *hs[i].orig = method_getImplementation(m);
+        method_setImplementation(m, hs[i].fn);
+        installed++;
     }
-    free(list);
     if (installed > 0) {
-        g_arcProbeInstalled = 1;
-        tgk_arcLog([NSString stringWithFormat:@"#0 [arc-probe3] installed=%d hooks screen=%@ seq-anchored", installed, tgk_arcScreen()]);
+        g_arcBandInstalled = 1;
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[band] installed=%d/4 radius=%.1f start=%.1f sweep=%.1f band=%.1f lift=%.2f",
+            installed, tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0),
+            tgk_prefDouble(kOpenPrefsDomain, @"arcMenuStartAngle", 174.0),
+            tgk_prefDouble(kOpenPrefsDomain, @"arcMenuSweepAngle", 90.0),
+            tgk_prefDouble(kDefaultsDomain, kArcBandLengthKey, 60.0),
+            tgk_prefDouble(kDefaultsDomain, kArcBandLiftKey, 1.0)]);
     } else {
-        tgk_arcLog(@"#0 [arc-probe3] installed=0 (no TOJB candidate)");
+        tgk_arcBandLog(@"[band] installed=0 (signature mismatch)");
     }
-    tgk_arcDumpMethods();   // 一次性方法清单，独立文件（保留）
 }
-#endif
