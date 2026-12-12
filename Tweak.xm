@@ -968,10 +968,19 @@ static void tgk_armCaptureHooks(void) {
 //   1) hook shouldReceiveTouch：原生返回 1 一律原样放行（零行为变化）；
 //      原生返回 0 时，若触点落在「贴底延伸带」内，改为返回 1，
 //      让 UIPanGestureRecognizer 开始跟踪 -> 手势 Began -> 菜单弹出。
-//   2) hook TOJBMETHOD182:：只记录实参坐标（不改值），用于确认放行后
-//      菜单逻辑拿到的点落在哪，必要时下一版再做坐标映射。
+//   2) hook TOJBMETHOD182:：延伸带手势期间把坐标映射到「该侧弧朝屏幕中间的那一端点」
+//      后再转发（模式 1）；模式 2 = 保持方向只把半径钳到弧上；模式 0 = 不映射。
 //   3) 延伸带只贴屏幕底边（y >= H - bandHeight），横向从该侧弧心朝屏幕
 //      中间延伸 bandLength；不向上加高，不挡 App 顶部 tab。
+//
+// v1.8.0 追加取证（实测 v1.7.0 日志：pass 大量命中、p182 也被调用，但每回只调 1 次）：
+//   => 延伸带触摸确实放行了、手势也进到 Open 内部了，但随后很快结束（原生手势 p182 调十几次）。
+//   => 高度怀疑被系统 home 手势 prevent 掉。故本版加三路取证 + 一路修复：
+//      · gestureRecognizerShouldBegin: 记录第二道闸返回
+//      · canBePreventedByGestureRecognizer: 记录谁在抢；延伸带手势期间强制返回 NO 抢不走
+//      · reset 记录手势被取消（Began 后夭折的硬证据）
+//      · TOJBMETHOD381 记录触发区判定返回
+//      · TOJBMETHOD182: 坐标映射（arcBandMapMode，默认 1）
 //
 // 几何实时取自 TrollOpen 自身配置（com.charlieleung.trollopenjbprefs）：
 //   arcRadius=65 arcOffsetX=3 arcOffsetY=9 arcSide=2（左右双侧）
@@ -990,7 +999,7 @@ static NSString *const kArcBandEnabledKey = @"arcBandEnabled";
 static NSString *const kArcBandLengthKey  = @"arcBandLength";
 static NSString *const kArcBandHeightKey  = @"arcBandHeight";
 
-#define TGK_ARC_BAND_LOG_CAP 800
+#define TGK_ARC_BAND_LOG_CAP 2000
 
 static void tgk_arcBandLog(NSString *line) {
 #if !TGK_NO_LOG
@@ -1088,6 +1097,36 @@ static BOOL tgk_isArcRecognizer(id obj) {
     return (nm && strcmp(nm, "TOJBClass041") == 0);
 }
 
+// ---- 共享状态：本次手势起点是否落在延伸带内（供后续 hook 判定上下文）----
+static int g_bandSide = 0;              // 0=无 1=左 2=右
+static CFAbsoluteTime g_bandTime = 0;
+
+static BOOL tgk_bandFlagActive(void) {
+    if (g_bandSide == 0) return NO;
+    return (CFAbsoluteTimeGetCurrent() - g_bandTime) < 3.0;
+}
+
+// 该侧弧「朝屏幕中间」的那一端点（沿弧半径的落点）
+//   角度取 Open 自身 arcMenuStartAngle（默认 174）；左弧按 180-θ 镜像。
+static CGPoint tgk_arcBandAnchor(BOOL left) {
+    CGRect b = tgk_screenBounds();
+    double radius = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
+    double offX   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
+    double offY   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
+    double start  = tgk_prefDouble(kOpenPrefsDomain, @"arcMenuStartAngle", 174.0);
+    if (radius < 10.0) radius = 65.0;
+    double ang = left ? (180.0 - start) : start;
+    double rad = ang * 3.14159265358979323846 / 180.0;
+    CGFloat cx = (CGFloat)(left ? (offX + radius) : (b.size.width - offX - radius));
+    CGFloat cy = (CGFloat)(b.size.height - offY - radius);
+    return CGPointMake(cx + (CGFloat)(radius * cos(rad)), cy + (CGFloat)(radius * sin(rad)));
+}
+
+// 映射模式：0=不映射 1=固定到该侧弧内侧端点 2=保持方向、半径钳到弧上
+static int tgk_bandMapMode(void) {
+    return (int)tgk_prefDouble(kDefaultsDomain, @"arcBandMapMode", 1.0);
+}
+
 // ---- hook 1：- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch ----
 static IMP g_origShouldReceive = NULL;
 
@@ -1111,6 +1150,8 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     BOOL hitL = tgk_inBottomBand(p, gl, b);
     BOOL hitR = tgk_inBottomBand(p, gr2, b);
     if (hitL || hitR) {
+        g_bandSide = hitL ? 1 : 2;
+        g_bandTime = CFAbsoluteTimeGetCurrent();
         tgk_arcBandLog([NSString stringWithFormat:
             @"[pass] pt=(%.1f,%.1f) side=%@ len=%.0f scr=%.0fx%.0f",
             p.x, p.y, hitL ? @"L" : @"R",
@@ -1122,11 +1163,84 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     return NO;
 }
 
-// ---- hook 2：- (void)TOJBMETHOD182:(CGPoint)p —— 只记实参，不改值 ----
+// ---- hook 2：- (BOOL)gestureRecognizerShouldBegin: —— 第二道闸，确认延伸带手势是否 Began ----
+static IMP g_origShouldBegin = NULL;
+
+static BOOL tgk_shouldBegin(id self, SEL _cmd, id gr) {
+    BOOL r = YES;
+    if (g_origShouldBegin) r = ((BOOL(*)(id,SEL,id))g_origShouldBegin)(self, _cmd, gr);
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog([NSString stringWithFormat:@"[begin] %d", r ? 1 : 0]);
+    }
+    return r;
+}
+
+// ---- hook 3：- (BOOL)canBePreventedByGestureRecognizer: —— 谁在抢这个手势 ----
+// 原生返回 1 = 本识别器可被对方 prevent。延伸带手势期间强制 0（不让系统 home 手势抢走）。
+static IMP g_origCanBePrevented = NULL;
+
+static BOOL tgk_canBePreventedBy(id self, SEL _cmd, id other) {
+    BOOL r = YES;
+    if (g_origCanBePrevented) r = ((BOOL(*)(id,SEL,id))g_origCanBePrevented)(self, _cmd, other);
+    if (!tgk_isArcRecognizer(self)) return r;
+    if (!tgk_bandFlagActive()) return r;
+    const char *nm = other ? class_getName(object_getClass(other)) : "nil";
+    tgk_arcBandLog([NSString stringWithFormat:@"[prevent] other=%s orig=%d -> NO", nm, r ? 1 : 0]);
+    return NO;
+}
+
+// ---- hook 4：- (void)reset —— 手势被取消时唯一会走这里，是「Began 后夭折」的硬证据 ----
+static IMP g_origReset = NULL;
+
+static void tgk_reset(id self, SEL _cmd) {
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog(@"[reset] gesture reset");
+    }
+    if (g_origReset) ((void(*)(id,SEL))g_origReset)(self, _cmd);
+}
+
+// ---- hook 5：- (BOOL)TOJBMETHOD381 —— 无参 BOOL，疑为触发区判定 ----
+static IMP g_orig381 = NULL;
+
+static BOOL tgk_method381(id self, SEL _cmd) {
+    BOOL r = YES;
+    if (g_orig381) r = ((BOOL(*)(id,SEL))g_orig381)(self, _cmd);
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog([NSString stringWithFormat:@"[m381] %d", r ? 1 : 0]);
+    }
+    return r;
+}
+
+// ---- hook 6：- (void)TOJBMETHOD182:(CGPoint)p —— 延伸带手势时映射坐标后转发 ----
 static IMP g_orig182 = NULL;
 
 static void tgk_method182(id self, SEL _cmd, CGPoint p) {
-    tgk_arcBandLog([NSString stringWithFormat:@"[p182] (%.1f,%.1f)", p.x, p.y]);
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        int mode = tgk_bandMapMode();
+        CGPoint np = p;
+        if (mode == 1) {
+            np = tgk_arcBandAnchor(g_bandSide == 1);
+        } else if (mode == 2) {
+            CGRect b = tgk_screenBounds();
+            double radius = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
+            double offX   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
+            double offY   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
+            if (radius < 10.0) radius = 65.0;
+            CGFloat cx = (CGFloat)((g_bandSide == 1) ? (offX + radius)
+                                                     : (b.size.width - offX - radius));
+            CGFloat cy = (CGFloat)(b.size.height - offY - radius);
+            double dx = p.x - cx, dy = p.y - cy;
+            double len = sqrt(dx * dx + dy * dy);
+            if (len > 1.0) {
+                np = CGPointMake(cx + (CGFloat)(dx / len * radius),
+                                 cy + (CGFloat)(dy / len * radius));
+            }
+        }
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[p182-map] m=%d from=(%.1f,%.1f) to=(%.1f,%.1f)",
+            mode, p.x, p.y, np.x, np.y]);
+        p = np;
+    }
     if (g_orig182) ((void(*)(id,SEL,CGPoint))g_orig182)(self, _cmd, p);
 }
 
@@ -1152,12 +1266,31 @@ static void tgk_installArcBand(void) {
         g_orig182 = method_setImplementation(m182, (IMP)tgk_method182);
     }
 
+    // v1.8.0：手势竞争链取证 —— Began 闸 / 被谁 prevent / 中途 reset / 触发区判定
+    SEL selBegin = @selector(gestureRecognizerShouldBegin:);
+    Method mBegin = class_getInstanceMethod(c, selBegin);
+    if (mBegin) g_origShouldBegin = method_setImplementation(mBegin, (IMP)tgk_shouldBegin);
+
+    SEL selPrev = @selector(canBePreventedByGestureRecognizer:);
+    Method mPrev = class_getInstanceMethod(c, selPrev);
+    if (mPrev) g_origCanPrevented = method_setImplementation(mPrev, (IMP)tgk_canBePreventedBy);
+
+    SEL selReset = @selector(reset);
+    Method mReset = class_getInstanceMethod(c, selReset);
+    if (mReset) g_origReset = method_setImplementation(mReset, (IMP)tgk_reset);
+
+    SEL sel381 = NSSelectorFromString(@"TOJBMETHOD381");
+    Method m381 = class_getInstanceMethod(c, sel381);
+    if (m381) g_orig381 = method_setImplementation(m381, (IMP)tgk_method381);
+
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] ok scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d",
+        @"[install] v1.8.0 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
-        m182 ? @"hook" : @"miss", shared ? 1 : 0]);
+        m182 ? @"hook" : @"miss", shared ? 1 : 0, tgk_bandMapMode(),
+        mBegin ? @"hook" : @"miss", mPrev ? @"hook" : @"miss",
+        mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss"]);
 }
