@@ -382,31 +382,30 @@ static void tgk_installSplitHooks(void) {
     }
 }
 
-// 手势 target 是否含指定类名（精准放行特定功能视图，如截图捕获视图 TOJBClass046）
-static BOOL gestureTargetsClass(UIGestureRecognizer *gr, const char *name) {
+// v1.4.4：单次遍历同时取两项信息。
+//   旧实现 gestureTargetsClass + gestureTargetsTroll 各读一次 _targets ——
+//   而 -valueForKey:@"_targets" 是 KVC 读私有 ivar，每次都会生成一层
+//   NSArray/包装对象；对同一个手势等于白做两次。
+//   -addGestureRecognizer: 是全局 hook（SpringBoard 里唯一会进我们代码的通用入口），
+//   把这里从「两次 KVC」压成「一次 KVC」，行为完全等价，代价减半。
+//   has046 = target 是区域截图捕获视图（要放行）；isTroll = target 是 TrollOpen 类。
+static void tgk_gestureTargetFlags(UIGestureRecognizer *gr, BOOL *has046, BOOL *isTroll) {
+    BOOL f046 = NO, ftroll = NO;
     @try {
         NSArray *targets = [gr valueForKey:@"_targets"];
         for (id t in targets) {
             id target = [t valueForKey:@"_target"];
-            if (target) {
+            if (!target) continue;
+            if (!ftroll && isTrollClass(target)) ftroll = YES;
+            if (!f046) {
                 const char *cn = class_getName(object_getClass(target));
-                if (cn && strstr(cn, name)) return YES;
+                if (cn && strstr(cn, "TOJBClass046")) f046 = YES;
             }
+            if (f046 && ftroll) break;          // 两项都拿到就不再看后面的 target
         }
     } @catch (NSException *e) {}
-    return NO;
-}
-
-// 手势的 target 回调对象是否是 TrollOpen（TOJB/Troll）类？
-static BOOL gestureTargetsTroll(UIGestureRecognizer *gr) {
-    @try {
-        NSArray *targets = [gr valueForKey:@"_targets"];
-        for (id t in targets) {
-            id target = [t valueForKey:@"_target"];
-            if (target && isTrollClass(target)) return YES;
-        }
-    } @catch (NSException *e) {}
-    return NO;
+    if (has046)  *has046  = f046;
+    if (isTroll) *isTroll = ftroll;
 }
 
 // 视图是否处在“系统手势层”（UISystemGestureView / _UISystemGestureWindow）。
@@ -428,8 +427,10 @@ static BOOL isSystemGestureView(UIView *v) {
 static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
     if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮上的拖动
-    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;       // 放行：区域截图捕获视图
-    if (!gestureTargetsTroll(gr)) return NO;
+    BOOL has046 = NO, isTroll = NO;
+    tgk_gestureTargetFlags(gr, &has046, &isTroll);
+    if (has046) return NO;                                        // 放行：区域截图捕获视图
+    if (!isTroll) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
 }
@@ -439,8 +440,10 @@ static BOOL isTrollMovePanToBlock(UIGestureRecognizer *gr, UIView *view) {
 static BOOL isTrollTapToBlock(UIGestureRecognizer *gr, UIView *view) {
     if (![gr isKindOfClass:[UITapGestureRecognizer class]]) return NO;
     if (view && [view isKindOfClass:[UIButton class]]) return NO;  // 放行功能按钮点击
-    if (gestureTargetsClass(gr, "TOJBClass046")) return NO;       // 放行：区域截图捕获视图的点击
-    if (!gestureTargetsTroll(gr)) return NO;
+    BOOL has046 = NO, isTroll = NO;
+    tgk_gestureTargetFlags(gr, &has046, &isTroll);
+    if (has046) return NO;                                        // 放行：区域截图捕获视图的点击
+    if (!isTroll) return NO;
     if (isSystemGestureView(view)) return NO;
     return YES;
 }
