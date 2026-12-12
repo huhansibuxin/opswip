@@ -1177,20 +1177,31 @@ static CGPoint tgk_arcPointAtAngle(BOOL left, double ang) {
 static CGPoint g_bandStartPt = {0, 0};
 static int g_locLogCnt = 0;               // 映射日志降噪：每 4 次记 1 次
 
+// v1.9.1：映射必须「连续且可逆」！
+// v1.9.0 实测：菜单能弹出（182/trackingGestureActive 那条链已通），但菜单"卡住"选不了。
+// 日志证据：手指一直在动 raw y = 899 -> 832 -> 807 -> 783，而 map 恒定 (77.0,793.6)。
+// 原因：t = (start.y - raw.y)/60，上滑 100pt+ 后 t 早就 >1 被 clamp，
+//       映射点钉死在弧末端（-82°）。Open 的选菜 handler（081 里 g_flag==1 分支
+//       调到 0xc50，传 p 和 anchor）每次都收到这个恒定点 => 选中项永不移动 => 卡住。
+// 修法：把「扫角量程」放大到真实滑动距离（默认 130pt），且保持线性可逆
+//       —— 手指下移角度就回退，p 全程跟着手指走，才能像原生一样连续选菜单。
+static double g_lastAmp = 0.0;            // 供日志显示本次映射扫过的角度
+
 // 滑多少 pt 视为扫满整段弧（90° 区间）
 static double tgk_bandSweepDistance(void) {
-    double d = tgk_prefDouble(kDefaultsDomain, @"arcBandSweepDist", 60.0);
-    if (d < 20.0) d = 60.0;
+    double d = tgk_prefDouble(kDefaultsDomain, @"arcBandSweepDist", 130.0);
+    if (d < 20.0) d = 130.0;
     return d;
 }
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
-    double up = g_bandStartPt.y - raw.y;      // 向上滑为正
-    if (up < 0.0) up = 0.0;
+    double up = g_bandStartPt.y - raw.y;      // 向上滑为正，向下滑为负（可逆）
     double t = up / tgk_bandSweepDistance();
-    if (t > 1.0) t = 1.0;
+    double amp = t * 90.0;
+    if (amp < 0.0) amp = 0.0;
+    if (amp > 88.0) amp = 88.0;               // 区间 90°，留 2° 余量
+    g_lastAmp = amp;
 
-    double amp = t * 88.0;                    // 区间 90°，留 2° 余量
     double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
     return tgk_arcPointAtAngle(left, ang);
 }
@@ -1368,7 +1379,8 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     tgk_bandFlagTouch();
     if ((g_locLogCnt++ & 7) == 0) {
         tgk_arcBandLog([NSString stringWithFormat:
-            @"[loc] raw=(%.1f,%.1f) map=(%.1f,%.1f)", raw.x, raw.y, np.x, np.y]);
+            @"[loc] raw=(%.1f,%.1f) amp=%.1f map=(%.1f,%.1f)",
+            raw.x, raw.y, g_lastAmp, np.x, np.y]);
     }
     if (view == nil) return np;
     return [(UIView *)view convertPoint:np fromView:nil];
@@ -1571,7 +1583,7 @@ static void tgk_installArcBand(void) {
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.9.0 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@",
+        @"[install] v1.9.1 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@ sweep=%.0f",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
@@ -1584,5 +1596,6 @@ static void tgk_installArcBand(void) {
         mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss",
         locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
         m081 ? @"hook" : @"miss",
-        mTgaG ? @"hook" : @"miss", mTgaS ? @"hook" : @"miss", mAdj ? @"hook" : @"miss"]);
+        mTgaG ? @"hook" : @"miss", mTgaS ? @"hook" : @"miss", mAdj ? @"hook" : @"miss",
+        tgk_bandSweepDistance()]);
 }
