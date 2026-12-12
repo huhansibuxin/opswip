@@ -1260,7 +1260,10 @@ static void tgk_reset(id self, SEL _cmd) {
     if (g_origReset) ((void(*)(id,SEL))g_origReset)(self, _cmd);
 }
 
-// ---- hook 5：- (BOOL)TOJBMETHOD381 —— 触发区判定（与 begin 返回值完全同步）----
+// ---- hook 5：- (BOOL)TOJBMETHOD381 —— 触发区判定 ----
+// v1.8.3 实测：带内手势 [m381] 恒为 0，此后 [state] 1/2/3 走完但目标 target
+// 一次都没取过位置（[loc] 零调用）。=> 381 是 target 干活前的前置闸。
+// v1.8.4：带内手势期间强制返回 YES，让 target 真正进入处理流程。
 static IMP g_orig381 = NULL;
 
 static BOOL tgk_method381(id self, SEL _cmd) {
@@ -1270,10 +1273,26 @@ static BOOL tgk_method381(id self, SEL _cmd) {
         int cur = r ? 1 : 0;
         if (cur != g_m381Last) {
             g_m381Last = cur;
-            tgk_arcBandLog([NSString stringWithFormat:@"[m381] %d", cur]);
+            tgk_arcBandLog([NSString stringWithFormat:@"[m381] orig=%d -> YES", cur]);
         }
+        tgk_bandFlagTouch();
+        return YES;
     }
     return r;
+}
+
+// ---- hook 5b（v1.8.4）：- (void)TOJBMETHOD081:(id) —— 041 自己的单参方法 ----
+// 041 无 handler，但 081 签名 v24@0:8@16 恰好是「action 收到识别器」的形状，
+// 极可能就是目标动作入口。记录它是否被调、参数是什么类。
+static IMP g_orig081 = NULL;
+
+static void tgk_method081(id self, SEL _cmd, id arg) {
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        const char *nm = arg ? class_getName(object_getClass(arg)) : "nil";
+        tgk_arcBandLog([NSString stringWithFormat:@"[m081] arg=%s", nm]);
+        tgk_bandFlagTouch();
+    }
+    if (g_orig081) ((void(*)(id,SEL,id))g_orig081)(self, _cmd, arg);
 }
 
 // ---- hook 6b（v1.8.2 核心候选）：- (CGPoint)locationInView:(UIView *)view ----
@@ -1436,15 +1455,21 @@ static void tgk_installArcBand(void) {
         cancelOK = (g_origTouchesCancelled != NULL);
     }
 
+    // v1.8.4：081（疑为动作入口）
+    SEL sel081 = NSSelectorFromString(@"TOJBMETHOD081:");
+    Method m081 = class_getInstanceMethod(c, sel081);
+    if (m081) g_orig081 = method_setImplementation(m081, (IMP)tgk_method081);
+
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.3 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@",
+        @"[install] v1.8.4 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
         m182 ? @"hook" : @"miss", shared ? 1 : 0, tgk_bandMapMode(),
         mBegin ? @"hook" : @"miss", mPrev ? @"hook" : @"miss",
         mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss",
-        locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss"]);
+        locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
+        m081 ? @"hook" : @"miss"]);
 }
