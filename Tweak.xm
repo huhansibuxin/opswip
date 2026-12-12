@@ -27,7 +27,7 @@
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
-// v1.6.0：ARC 触发区下缘延伸带（定义在文件末尾，正式版与诊断版都编入）
+// v1.6.1：ARC 触发区下缘延伸带（定义在文件末尾，正式版与诊断版都编入）
 static void tgk_installArcBand(void);
 
 // v1.0.70：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
@@ -595,7 +595,7 @@ static void tgk_settingsChangedCallback(CFNotificationCenterRef center, void *ob
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
 
-        // v1.6.0：ARC 触发区下缘延伸带（正式功能，不依赖日志宏）。
+        // v1.6.1：ARC 触发区下缘延伸带（正式功能，不依赖日志宏）。
         // hook UITouch + TOJBClass041 的 touches，等类注册完再装；多次重试，装好即 return。
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_installArcBand(); });
@@ -951,7 +951,7 @@ static void tgk_armCaptureHooks(void) {
 }
 
 // ====================================================================
-// v1.6.0：ARC 触发区"下缘延伸带"（A 方法，正式功能，诊断版+日常版都编入）
+// v1.6.1：ARC 触发区"下缘延伸带"（A 方法，正式功能，诊断版+日常版都编入）
 // --------------------------------------------------------------------
 // 需求：弧手势在下缘往屏幕中间多划一点就掉出判定 → 手势没被 TrollOpen 吞掉，
 //       被系统 home 手势接管 → 退后台。A 方法用"坐标投影"提高触发成功率：
@@ -1093,27 +1093,54 @@ static BOOL tgk_pointInBand(CGPoint p, TGKArcGeom g, CGRect bounds) {
     return NO;
 }
 
-// 把带内触点按 lift 强度拉回弧上（保角度，只改半径到 radius+1）
+static BOOL g_bandDidClampAngle = NO; // 诊断：本次投影是否钳过角度
+
+// 把带内触点按 lift 强度拉回弧上，并把角度钳回原生扫角区间。
+// 关键修复（v1.6.1）：上一版只钳半径、保角度，手指划过弧端点后角度越界
+// （右弧 >264° / 左弧镜像后 >264°），原生判定认为"划出弧区"→ 退后台。
+// 本版同时把角度钳进 [start, start+sweep]，保证投影点永远落在原生弧内。
 static CGPoint tgk_projectOntoArc(CGPoint p, TGKArcGeom g, CGRect bounds) {
     CGPoint c = tgk_arcCenter(g, bounds);
     CGFloat dx = p.x - c.x;
     CGFloat dy = p.y - c.y;
     CGFloat r = sqrtf(dx * dx + dy * dy);
     if (r < 0.001f) return p;
+
+    // 统一到"左弧坐标系"做角度钳制：右弧对 x 镜像（与 tgk_pointInBand 一致）
+    CGFloat ang = atan2f(dy, dx) * 180.0f / (CGFloat)M_PI;
+    if (ang < 0) ang += 360.0f;
+    CGFloat a = g.sideLeft ? ang : (180.0f - ang);
+    if (a < 0) a += 360.0f;
+
+    CGFloat s = g.startDeg;
+    while (s < 0) s += 360.0f;
+    CGFloat e = s + g.sweepDeg;
+    // 收一点内边距，避免钳到端点仍被判越界
+    CGFloat pad = 4.0f;
+    CGFloat clampedA = a;
+    if (clampedA < s + pad) clampedA = s + pad;
+    if (clampedA > e - pad) clampedA = e - pad;
+    g_bandDidClampAngle = (fabsf(clampedA - a) > 0.01f);
+    a = clampedA;
+
+    // 镜像回实际屏幕侧的真实角度
+    CGFloat realAng = g.sideLeft ? a : (180.0f - a);
+    if (realAng < 0) realAng += 360.0f;
+
     CGFloat target = g.radius + 1.0f;   // 落在弧内侧 1pt，确保判定认为"在弧上"
     CGFloat nr = r + (target - r) * g.lift;
-    CGFloat scale = nr / r;
-    return CGPointMake(c.x + dx * scale, c.y + dy * scale);
+    CGFloat rad = realAng * (CGFloat)M_PI / 180.0f;
+    return CGPointMake(c.x + nr * cosf(rad), c.y + nr * sinf(rad));
 }
 
 // ---- 单实例 isa-swizzle：只改当前 UITouch 的 -locationInView: ----
 // 用一个动态子类承载修正版 IMP；原类 IMP 存在 g_locOrig，调用完还原 isa。
 static IMP g_locOrig = NULL;
 static Class g_touchSubclass = Nil;
-static BOOL g_bandActive = NO;       // 041 处理 touches 期间为 YES
-static UITouch *g_bandTouch = nil;   // 当前被修正的 touch（弱语义，手动管理）
-static Class g_bandOrigClass = Nil;  // 换 isa 前的原始类，结束时精确还原
-static TGKArcGeom g_bandGeom;
+static BOOL g_bandActive = NO;       // 当前手势处于投影跟踪（began 命中门控才置 YES）
+static UITouch *g_bandTouch = nil;   // 被跟踪的 touch（手势级，ended/cancel 清）
+static Class g_bandOrigClass = Nil;  // 换 isa 前的原始类，手势结束时还原
+static TGKArcGeom g_bandGeom;        // 缓存：began 读一次，moved 复用，避免高频读偏好
 static CGRect g_bandBounds;
 
 // 修正版 -locationInView:；view 通常是 041 自己。返回窗口坐标需按 view 换算。
@@ -1126,12 +1153,12 @@ static CGPoint tgk_band_locationInView(id self, SEL _cmd, UIView *view) {
     CGPoint out = windowPt;
     if (g_bandActive && self == g_bandTouch && windowPt.x >= 0) {
         if (tgk_pointInBand(windowPt, g_bandGeom, g_bandBounds)) {
+            g_bandDidClampAngle = NO;
             out = tgk_projectOntoArc(windowPt, g_bandGeom, g_bandBounds);
             tgk_arcBandLog([NSString stringWithFormat:
-                @"[band] raw=(%.1f,%.1f) -> (%.1f,%.1f) side=%d r=%.1f band=%.1f lift=%.2f",
+                @"[band] raw=(%.1f,%.1f) -> (%.1f,%.1f) side=%d clamp=%d lift=%.2f",
                 windowPt.x, windowPt.y, out.x, out.y,
-                g_bandGeom.sideLeft ? 1 : 0, g_bandGeom.radius,
-                g_bandGeom.bandLen, g_bandGeom.lift]);
+                g_bandGeom.sideLeft ? 1 : 0, g_bandDidClampAngle ? 1 : 0, g_bandGeom.lift]);
         }
     }
     // 调用方要的是相对 view 的坐标；换算回去
@@ -1144,10 +1171,18 @@ static CGPoint tgk_band_locationInView(id self, SEL _cmd, UIView *view) {
     return out;
 }
 
-// 给单个 touch 临时换成修正子类
+// 轻量门控：触点是否落在任一弧的粗包围盒内（含延伸带）。
+// 只在 touchesBegan 调一次：不在 → 整个手势完全透传，零 swizzle / 零极坐标计算。
+static BOOL tgk_bandCoarseHit(CGPoint p, TGKArcGeom g, CGRect bounds) {
+    CGPoint c = tgk_arcCenter(g, bounds);
+    CGFloat reach = g.radius + g.bandLen + 24.0f;
+    return (fabsf(p.x - c.x) <= reach && fabsf(p.y - c.y) <= reach);
+}
+
+// 给单个 touch 换一次 isa（began 命中门控时调用；整个手势期间保持到 ended）
 static inline void tgk_bandBeginTouch(id touch, BOOL left, CGRect bounds) {
     if (!touch) return;
-    g_bandGeom = tgk_arcGeomForSide(left);
+    g_bandGeom = tgk_arcGeomForSide(left);   // 读一次配置并缓存，moved 不再读
     g_bandBounds = bounds;
     g_bandTouch = (UITouch *)touch;
     if (g_touchSubclass) {
@@ -1164,8 +1199,11 @@ static inline void tgk_bandEndTouch(id touch) {
     g_bandOrigClass = Nil;
     g_bandTouch = nil;
 }
+static inline BOOL tgk_bandIsTracked(id touch) {
+    return g_bandActive && (UITouch *)touch == g_bandTouch;
+}
 
-// ---- hook TOJBClass041 的 touches：调原判定前做投影，调完还原 ----
+// ---- hook TOJBClass041 的 touches：门控过滤 + began 一次 swizzle，手势结束还原 ----
 static IMP g_orig041Began = NULL;
 static IMP g_orig041Moved = NULL;
 static IMP g_orig041Ended = NULL;
@@ -1179,24 +1217,34 @@ static CGRect tgk_bandBounds(void) {
 static void tgk_band_touchesBegan(id self, SEL _cmd, NSSet *touches, id ev) {
     UITouch *t = [touches anyObject];
     CGRect b = tgk_bandBounds();
-    BOOL left = ([t locationInView:nil].x < b.size.width / 2.0f);
-    tgk_bandBeginTouch(t, left, b);
+    CGPoint p = [t locationInView:nil];         // 此刻尚未 swizzle，真实坐标
+    TGKArcGeom gl = tgk_arcGeomForSide(YES);
+    TGKArcGeom gr = tgk_arcGeomForSide(NO);
+    BOOL hitL = tgk_bandCoarseHit(p, gl, b);
+    BOOL hitR = tgk_bandCoarseHit(p, gr, b);
+    if (!hitL && !hitR) {
+        // 门控未命中：普通触摸，直接透传，不 swizzle、不算极坐标
+        if (g_orig041Began) ((void(*)(id,SEL,id,id))g_orig041Began)(self, _cmd, touches, ev);
+        return;
+    }
+    BOOL left = hitL && !hitR ? YES : (hitR && !hitL ? NO : (p.x < b.size.width / 2.0f));
+    tgk_bandBeginTouch(t, left, b);             // swizzle 一次，本手势内保持
     if (g_orig041Began) ((void(*)(id,SEL,id,id))g_orig041Began)(self, _cmd, touches, ev);
-    tgk_bandEndTouch(t);
+    // 故意不在此还原：moved/ended 期间保持 swizzle，让投影持续生效
 }
 static void tgk_band_touchesMoved(id self, SEL _cmd, NSSet *touches, id ev) {
-    UITouch *t = [touches anyObject];
-    // 沿用 began 记录的两侧归属；若丢失则按当前 x 重新判断
-    BOOL left = g_bandTouch == t ? g_bandGeom.sideLeft : ([t locationInView:nil].x < tgk_bandBounds().size.width / 2.0f);
-    tgk_bandBeginTouch(t, left, tgk_bandBounds());
+    // 只处理被跟踪的 touch；其它触摸零开销透传（无 setClass / 无偏好读取）
     if (g_orig041Moved) ((void(*)(id,SEL,id,id))g_orig041Moved)(self, _cmd, touches, ev);
-    tgk_bandEndTouch(t);
 }
 static void tgk_band_touchesEnded(id self, SEL _cmd, NSSet *touches, id ev) {
+    UITouch *t = [touches anyObject];
     if (g_orig041Ended) ((void(*)(id,SEL,id,id))g_orig041Ended)(self, _cmd, touches, ev);
+    if (tgk_bandIsTracked(t)) tgk_bandEndTouch(t);   // 手势结束还原 isa
 }
 static void tgk_band_touchesCancelled(id self, SEL _cmd, NSSet *touches, id ev) {
+    UITouch *t = [touches anyObject];
     if (g_orig041Cancel) ((void(*)(id,SEL,id,id))g_orig041Cancel)(self, _cmd, touches, ev);
+    if (tgk_bandIsTracked(t)) tgk_bandEndTouch(t);
 }
 
 static void tgk_installArcBand(void) {
