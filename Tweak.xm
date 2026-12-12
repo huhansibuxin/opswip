@@ -1198,6 +1198,7 @@ static void tgk_installArcProbe(void) {
         { NSSelectorFromString(@"TOJBMETHOD264"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
         { NSSelectorFromString(@"TOJBMETHOD363"),  26, (IMP)tgk_p3_vNoarg, P3_V0 },
     };
+    int installed = 0;
     int pcount = sizeof(probes) / sizeof(probes[0]);
     for (int i = 0; i < n && g_arcHookCount < TGK_ARC_PROBE_MAX; i++) {
         Class c = list[i];
