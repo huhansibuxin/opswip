@@ -1217,6 +1217,8 @@ static double tgk_bandTravelT(void) {
 }
 
 static void tgk_tryInstall098(void);      // 前向：菜单选菜 hook 的懒装配兜底
+static IMP g_orig098a = NULL;             // 前向：TOJBClass004 选菜原始 IMP
+static IMP g_orig098b = NULL;             // 前向：TOJBClass009 选菜原始 IMP
 
 // 映射模式：0=不映射 1=固定到该侧弧内侧端点 2=保持方向、半径钳到弧上
 static int tgk_bandMapMode(void) {
@@ -1420,8 +1422,7 @@ static BOOL tgk_isMenuMesh(id obj) {
     return (strcmp(nm, "TOJBClass004") == 0 || strcmp(nm, "TOJBClass009") == 0);
 }
 
-static IMP g_orig098a = NULL;             // TOJBClass004
-static IMP g_orig098b = NULL;             // TOJBClass009
+// g_orig098a / g_orig098b 已在上面前向声明（shouldReceiveTouch 兜底要用）。
 
 static id tgk_method098_core(id self, SEL _cmd, CGPoint pt, IMP o) {
     id hit = NULL;
