@@ -1,6 +1,6 @@
 Package: com.boss.trollgesturekiller
 Name: TrollGestureKiller
-Version: 1.5.1-probe2
+Version: 1.5.2-probe3
 Architecture: iphoneos-arm64
 Description: TrollOpen 浮窗手势禁用 + 长截图红点提示 + 缩小按钮旧版灵动岛动画 + 分屏默认左上角
 Maintainer: boss
