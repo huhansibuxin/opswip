@@ -1113,20 +1113,20 @@ static void tgk_bandFlagTouch(void) {
 static int  g_m381Last = -1;
 static char g_prevPreventName[96] = {0};
 
+// v1.9.0：trackingGestureActive（整条链总开关）取证状态
+static int   g_tgaLast = -1;
+static IMP   g_origTgaGet = NULL;
+static IMP   g_origTgaSet = NULL;
+
 static IMP g_origTouchLoc = NULL;
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left);   // 前向声明（定义在后面）
 
 static CGPoint tgk_touchLocationInView(id self, SEL _cmd, UIView *view) {
+    // v1.9.0：坐标改写统一收拢到 041 的 -locationInView:（081 真正取值的地方）。
+    // UITouch 层保持 100% 透传，避免两处同时改写把轨迹算歪。
     if (!g_origTouchLoc) return CGPointMake(-1, -1);
-    if (g_bandSide == 0 || !tgk_bandFlagActive()) {
-        return ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(self, _cmd, view);   // 非带内：零干预
-    }
-    CGPoint win = ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(self, _cmd, nil); // 先拿窗口坐标
-    CGPoint np = tgk_mapBandPoint(win, g_bandSide == 1);
-    tgk_bandFlagTouch();
-    if (view == nil) return np;
-    return [(UIView *)view convertPoint:np fromView:nil];
+    return ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(self, _cmd, view);
 }
 
 static CGPoint tgk_touchRawLocation(UITouch *touch) {
@@ -1154,6 +1154,20 @@ static double tgk_sideAnchorAngle(BOOL left) {
     return left ? (180.0 - start) : start;
 }
 
+// v1.9.0：弧上任意角度对应的屏幕点（窗口坐标）。
+// 角度约定按 Open 自身：0°=+x，顺时针为正（y 向下）；左弧按 180-θ 镜像。
+static CGPoint tgk_arcPointAtAngle(BOOL left, double ang) {
+    CGRect b = tgk_screenBounds();
+    double radius = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
+    double offX   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
+    double offY   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
+    if (radius < 10.0) radius = 65.0;
+    double rad = ang * 3.14159265358979323846 / 180.0;
+    CGFloat cx = (CGFloat)(left ? (offX + radius) : (b.size.width - offX - radius));
+    CGFloat cy = (CGFloat)(b.size.height - offY - radius);
+    return CGPointMake(cx + (CGFloat)(radius * cos(rad)), cy + (CGFloat)(radius * sin(rad)));
+}
+
 // v1.8.3：映射必须按「纵向位移」算！
 // 实测 v1.8.2 日志：老板在带内是往上滑的（from y 902 -> 731，纵向 170pt，横向 x 几乎不动），
 // 而 v1.8.2 用 raw.x 算进度 => 映射点几乎恒定 (301.7,833.7) => translation ≈ 0
@@ -1171,12 +1185,6 @@ static double tgk_bandSweepDistance(void) {
 }
 
 static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
-    CGRect b = tgk_screenBounds();
-    double radius  = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
-    double offX    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
-    double offY    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
-    if (radius < 10.0) radius = 65.0;
-
     double up = g_bandStartPt.y - raw.y;      // 向上滑为正
     if (up < 0.0) up = 0.0;
     double t = up / tgk_bandSweepDistance();
@@ -1184,10 +1192,7 @@ static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
 
     double amp = t * 88.0;                    // 区间 90°，留 2° 余量
     double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
-    double rad = ang * 3.14159265358979323846 / 180.0;
-    CGFloat cx = (CGFloat)(left ? (offX + radius) : (b.size.width - offX - radius));
-    CGFloat cy = (CGFloat)(b.size.height - offY - radius);
-    return CGPointMake(cx + (CGFloat)(radius * cos(rad)), cy + (CGFloat)(radius * sin(rad)));
+    return tgk_arcPointAtAngle(left, ang);
 }
 
 // 映射模式：0=不映射 1=固定到该侧弧内侧端点 2=保持方向、半径钳到弧上
@@ -1224,6 +1229,7 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
         g_bandStartPt = p;                // 记录起点：映射按纵向位移换算扫角
         g_locLogCnt = 0;
         g_m381Last = -1;
+        g_tgaLast = -1;
         g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
         tgk_arcBandLog([NSString stringWithFormat:
             @"[pass] pt=(%.1f,%.1f) side=%@ len=%.0f scr=%.0fx%.0f",
@@ -1237,15 +1243,37 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
 }
 
 // ---- hook 2：- (BOOL)gestureRecognizerShouldBegin: —— 第二道闸 ----
-// v1.8.1 核心修复：实测 v1.8.0 日志 [pass] 之后必定 [begin] 0 -> [reset]，
-//   即原生第二道闸直接拒绝延伸带手势。延伸带手势期间强制返回 YES。
+// v1.9.0 关键发现（静态反汇编 TOJBClass041 全部 17 个方法后确认）：
+//   · TOJBMETHOD182:(CGPoint) 是全二进制里**唯一**把 trackingGestureActive 置 YES 的地方，
+//     它同时把实参存成全局 anchor 点（0x948c90）、把 g_flag 清零。
+//   · gestureRecognizerShouldBegin: 第一句就是 if (!trackingGestureActive) return NO;
+//   · TOJBMETHOD081:（真正的动作体）第一句是 if (!trackingGestureActive) return;
+//   · TOJBMETHOD381 只是派生 getter（trackingGestureActive || flag || state==1/2），不是闸门。
+//   => 延伸带之所以「有反应但不弹菜单」：我们从没走过 182，trackingGestureActive 永远是 NO，
+//      081 每帧空转返回，自然既没有 [loc] 也没有 [p182]。
+//   本版：带内手势 Began 时自己调一次原生 182（anchor 取该侧弧起始角上的点），把开关打开。
 static IMP g_origShouldBegin = NULL;
+static IMP g_orig182 = NULL;              // 前向：shouldBegin 里要主动调用原生 182
+static IMP g_setAdjIMP = NULL;            // setIsAdjustingMode: 的原生 IMP（装配时填入）
 
 static BOOL tgk_shouldBegin(id self, SEL _cmd, id gr) {
     BOOL r = YES;
     if (g_origShouldBegin) r = ((BOOL(*)(id,SEL,id))g_origShouldBegin)(self, _cmd, gr);
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
-        tgk_arcBandLog([NSString stringWithFormat:@"[begin] orig=%d -> YES", r ? 1 : 0]);
+        BOOL left = (g_bandSide == 1);
+        CGPoint anchor = tgk_arcPointAtAngle(left, tgk_sideAnchorAngle(left));
+        if (g_orig182) {
+            ((void(*)(id,SEL,CGPoint))g_orig182)(self, NSSelectorFromString(@"TOJBMETHOD182:"), anchor);
+        }
+        // 182 内部会通过一个 block 决定 isAdjustingMode（长按调整菜单时才是 YES）。
+        // 延伸带是「新起手势」，强制关掉，避免 081 走调整分支。
+        SEL sAdj = NSSelectorFromString(@"setIsAdjustingMode:");
+        if (g_setAdjIMP) {
+            ((void(*)(id,SEL,BOOL))g_setAdjIMP)(self, sAdj, NO);
+        }
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[begin] orig=%d -> YES p182anchor=(%.1f,%.1f)",
+            r ? 1 : 0, anchor.x, anchor.y]);
         tgk_bandFlagTouch();
         return YES;                       // 带内手势一律放行 Began
     }
@@ -1323,23 +1351,27 @@ static void tgk_method081(id self, SEL _cmd, id arg) {
     if (g_orig081) ((void(*)(id,SEL,id))g_orig081)(self, _cmd, arg);
 }
 
-// ---- hook 6b：- (CGPoint)locationInView:(UIView *)view ----
-// v1.8.5 起这里只做「是否被调用」的取证，不再改写坐标 ——
-// 坐标统一在 UITouch 层映射，避免双重映射把轨迹算歪。
+// ---- hook 6b：- (CGPoint)locationInView:(UIView *)view —— ★ 081 的取坐标来源 ----
+// 反汇编确认：081 -> func_5cd40 -> 最终就是 [self locationInView:]（041 自己），
+// 不是 UITouch。所以这里必须返回合成轨迹，否则 Open 拿到的永远是带外的原始点。
+// 合成方式：起点 = 该侧弧起始角；随后随纵向位移沿弧扫 88°，复刻原生手势在弧上的轨迹。
 static IMP g_origLocation = NULL;
 
 static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
-    CGPoint p = CGPointMake(-1, -1);
-    if (g_origLocation && self) {
-        p = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);
+    if (!g_origLocation || !self) return CGPointMake(-1, -1);
+    if (!tgk_isArcRecognizer(self) || !tgk_bandFlagActive()) {
+        return ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);   // 非带内：零干预
     }
-    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
-        if ((g_locLogCnt++ & 15) == 0) {
-            tgk_arcBandLog([NSString stringWithFormat:@"[loc] (%.1f,%.1f)", p.x, p.y]);
-        }
-        tgk_bandFlagTouch();
+    CGPoint raw = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, nil); // 窗口坐标原始点
+    BOOL left = (g_bandSide == 1);
+    CGPoint np = tgk_mapBandPoint(raw, left);
+    tgk_bandFlagTouch();
+    if ((g_locLogCnt++ & 7) == 0) {
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[loc] raw=(%.1f,%.1f) map=(%.1f,%.1f)", raw.x, raw.y, np.x, np.y]);
     }
-    return p;
+    if (view == nil) return np;
+    return [(UIView *)view convertPoint:np fromView:nil];
 }
 
 // ---- hook 6c：- (void)setState:(long long)s —— 状态机取证（0=Possible 1=Began 2=Changed 3=Ended 4=Cancelled 5=Failed）----
@@ -1364,12 +1396,39 @@ static void tgk_touchesCancelled(id self, SEL _cmd, id touches, id event) {
     if (g_origTouchesCancelled) ((void(*)(id,SEL,id,id))g_origTouchesCancelled)(self, _cmd, touches, event);
 }
 
-// ---- hook 6：- (void)TOJBMETHOD182:(CGPoint)p —— 延伸带手势时映射坐标后转发 ----
-static IMP g_orig182 = NULL;
+// ---- hook 5c（v1.9.0）：trackingGestureActive —— 整条链的总开关，只记变化 ----
+// 状态变量已上移到共享状态区（shouldReceiveTouch 里要重置 g_tgaLast）。
 
+static BOOL tgk_tgaGetter(id self, SEL _cmd) {
+    BOOL r = NO;
+    if (g_origTgaGet) r = ((BOOL(*)(id,SEL))g_origTgaGet)(self, _cmd);
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        int cur = r ? 1 : 0;
+        if (cur != g_tgaLast) {
+            g_tgaLast = cur;
+            tgk_arcBandLog([NSString stringWithFormat:@"[tga] GET -> %d", cur]);
+        }
+        tgk_bandFlagTouch();
+    }
+    return r;
+}
+
+static void tgk_tgaSetter(id self, SEL _cmd, BOOL v) {
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog([NSString stringWithFormat:@"[tga] SET %d", v ? 1 : 0]);
+        tgk_bandFlagTouch();
+    }
+    if (g_origTgaSet) ((void(*)(id,SEL,BOOL))g_origTgaSet)(self, _cmd, v);
+}
+
+// ---- hook 6：- (void)TOJBMETHOD182:(CGPoint)p —— 「开始跟踪」入口（置 trackingGestureActive=YES + 存 anchor）----
+// g_orig182 已在前面前向声明（shouldBegin 需要主动调用它）。
 static void tgk_method182(id self, SEL _cmd, CGPoint p) {
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
         tgk_bandFlagTouch();              // 手势仍在推进：窗口续命
+        if ((g_locLogCnt++ & 7) == 0) {
+            tgk_arcBandLog([NSString stringWithFormat:@"[p182] (%.1f,%.1f)", p.x, p.y]);
+        }
         int mode = tgk_bandMapMode();
         if (mode == 0) {                  // 不做二次映射：UITouch 层已处理
             if (g_orig182) ((void(*)(id,SEL,CGPoint))g_orig182)(self, _cmd, p);
@@ -1443,6 +1502,19 @@ static void tgk_installArcBand(void) {
     Method m381 = class_getInstanceMethod(c, sel381);
     if (m381) g_orig381 = method_setImplementation(m381, (IMP)tgk_method381);
 
+    // v1.9.0：总开关取证（getter + setter）
+    SEL selTgaG = NSSelectorFromString(@"trackingGestureActive");
+    Method mTgaG = class_getInstanceMethod(c, selTgaG);
+    if (mTgaG) g_origTgaGet = method_setImplementation(mTgaG, (IMP)tgk_tgaGetter);
+
+    SEL selTgaS = NSSelectorFromString(@"setTrackingGestureActive:");
+    Method mTgaS = class_getInstanceMethod(c, selTgaS);
+    if (mTgaS) g_origTgaSet = method_setImplementation(mTgaS, (IMP)tgk_tgaSetter);
+
+    SEL selAdj = NSSelectorFromString(@"setIsAdjustingMode:");
+    Method mAdj = class_getInstanceMethod(c, selAdj);
+    if (mAdj) g_setAdjIMP = method_getImplementation(mAdj);
+
     // v1.8.2：locationInView:（核心候选）+ 状态机/取消取证
     // 基类方法一律走 addMethod，避免把 UIGestureRecognizer 全局改掉。
     BOOL locOK = NO, stateOK = NO, cancelOK = NO;
@@ -1488,26 +1560,29 @@ static void tgk_installArcBand(void) {
     Method m081 = class_getInstanceMethod(c, sel081);
     if (m081) g_orig081 = method_setImplementation(m081, (IMP)tgk_method081);
 
-    // v1.8.5 核心：UITouch 坐标层注入（全局一次性，只在带内手势期间改写）
-    BOOL touchOK = NO;
+    // v1.9.0：UITouch 层只保留 hook 以便取「未映射的原始坐标」，改写统一在 041 层做
     Class tc = objc_getClass("UITouch");
     SEL selTL = @selector(locationInView:);
     Method mTL = tc ? class_getInstanceMethod(tc, selTL) : NULL;
     if (mTL) {
         g_origTouchLoc = method_setImplementation(mTL, (IMP)tgk_touchLocationInView);
-        touchOK = (g_origTouchLoc != NULL);
     }
 
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.5 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ touch=%@",
+        @"[install] v1.9.0 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) anchorL=(%.0f,%.0f) anchorR=(%.0f,%.0f) p182=%@ shared=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ tga=%@/%@ adj=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
-        m182 ? @"hook" : @"miss", shared ? 1 : 0, tgk_bandMapMode(),
+        tgk_arcPointAtAngle(YES, tgk_sideAnchorAngle(YES)).x,
+        tgk_arcPointAtAngle(YES, tgk_sideAnchorAngle(YES)).y,
+        tgk_arcPointAtAngle(NO, tgk_sideAnchorAngle(NO)).x,
+        tgk_arcPointAtAngle(NO, tgk_sideAnchorAngle(NO)).y,
+        m182 ? @"hook" : @"miss", shared ? 1 : 0,
         mBegin ? @"hook" : @"miss", mPrev ? @"hook" : @"miss",
         mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss",
         locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
-        m081 ? @"hook" : @"miss", touchOK ? @"hook" : @"miss"]);
+        m081 ? @"hook" : @"miss",
+        mTgaG ? @"hook" : @"miss", mTgaS ? @"hook" : @"miss", mAdj ? @"hook" : @"miss"]);
 }
