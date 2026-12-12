@@ -1101,10 +1101,23 @@ static BOOL tgk_isArcRecognizer(id obj) {
 static int g_bandSide = 0;              // 0=无 1=左 2=右
 static CFAbsoluteTime g_bandTime = 0;
 
+// v1.8.1：手势期间的「上下文窗口」。
+// 实测 v1.8.0：pass 后 [m381] 连续 0、[begin] 0、[reset] —— 手势活不到 3s，
+// 窗口只要覆盖到手势结束即可；短窗口可避免污染紧随其后的原生手势。
+#define TGK_BAND_FLAG_WINDOW 1.2
+
 static BOOL tgk_bandFlagActive(void) {
     if (g_bandSide == 0) return NO;
-    return (CFAbsoluteTimeGetCurrent() - g_bandTime) < 3.0;
+    return (CFAbsoluteTimeGetCurrent() - g_bandTime) < TGK_BAND_FLAG_WINDOW;
 }
+
+static void tgk_bandFlagTouch(void) {
+    g_bandTime = CFAbsoluteTimeGetCurrent();   // 命中即续命，覆盖整段手势
+}
+
+// 日志降噪：m381 只记跳变、prevent 只记类名变化（否则几秒钟就灌满 2000 行上限）
+static int  g_m381Last = -1;
+static char g_prevPreventName[96] = {0};
 
 // 该侧弧「朝屏幕中间」的那一端点（沿弧半径的落点）
 //   角度取 Open 自身 arcMenuStartAngle（默认 174）；左弧按 180-θ 镜像。
@@ -1152,6 +1165,8 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     if (hitL || hitR) {
         g_bandSide = hitL ? 1 : 2;
         g_bandTime = CFAbsoluteTimeGetCurrent();
+        g_m381Last = -1;
+        g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
         tgk_arcBandLog([NSString stringWithFormat:
             @"[pass] pt=(%.1f,%.1f) side=%@ len=%.0f scr=%.0fx%.0f",
             p.x, p.y, hitL ? @"L" : @"R",
@@ -1163,20 +1178,26 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     return NO;
 }
 
-// ---- hook 2：- (BOOL)gestureRecognizerShouldBegin: —— 第二道闸，确认延伸带手势是否 Began ----
+// ---- hook 2：- (BOOL)gestureRecognizerShouldBegin: —— 第二道闸 ----
+// v1.8.1 核心修复：实测 v1.8.0 日志 [pass] 之后必定 [begin] 0 -> [reset]，
+//   即原生第二道闸直接拒绝延伸带手势。延伸带手势期间强制返回 YES。
 static IMP g_origShouldBegin = NULL;
 
 static BOOL tgk_shouldBegin(id self, SEL _cmd, id gr) {
     BOOL r = YES;
     if (g_origShouldBegin) r = ((BOOL(*)(id,SEL,id))g_origShouldBegin)(self, _cmd, gr);
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
-        tgk_arcBandLog([NSString stringWithFormat:@"[begin] %d", r ? 1 : 0]);
+        tgk_arcBandLog([NSString stringWithFormat:@"[begin] orig=%d -> YES", r ? 1 : 0]);
+        tgk_bandFlagTouch();
+        return YES;                       // 带内手势一律放行 Began
     }
     return r;
 }
 
 // ---- hook 3：- (BOOL)canBePreventedByGestureRecognizer: —— 谁在抢这个手势 ----
 // 原生返回 1 = 本识别器可被对方 prevent。延伸带手势期间强制 0（不让系统 home 手势抢走）。
+// 实测抢手：UIImmediateEdgeSwipe / _UIPendingEdgeSwipe / SBFluidSwitcherScreenEdgePan /
+//           UIScreenEdgePan / _UIDirectTouchObserver
 static IMP g_origCanBePrevented = NULL;
 
 static BOOL tgk_canBePreventedBy(id self, SEL _cmd, id other) {
@@ -1185,7 +1206,12 @@ static BOOL tgk_canBePreventedBy(id self, SEL _cmd, id other) {
     if (!tgk_isArcRecognizer(self)) return r;
     if (!tgk_bandFlagActive()) return r;
     const char *nm = other ? class_getName(object_getClass(other)) : "nil";
-    tgk_arcBandLog([NSString stringWithFormat:@"[prevent] other=%s orig=%d -> NO", nm, r ? 1 : 0]);
+    if (strncmp(nm, g_prevPreventName, sizeof(g_prevPreventName) - 1) != 0) {
+        strncpy(g_prevPreventName, nm, sizeof(g_prevPreventName) - 1);
+        g_prevPreventName[sizeof(g_prevPreventName) - 1] = '\0';
+        tgk_arcBandLog([NSString stringWithFormat:@"[prevent] other=%s orig=%d -> NO", nm, r ? 1 : 0]);
+    }
+    tgk_bandFlagTouch();
     return NO;
 }
 
@@ -1199,14 +1225,18 @@ static void tgk_reset(id self, SEL _cmd) {
     if (g_origReset) ((void(*)(id,SEL))g_origReset)(self, _cmd);
 }
 
-// ---- hook 5：- (BOOL)TOJBMETHOD381 —— 无参 BOOL，疑为触发区判定 ----
+// ---- hook 5：- (BOOL)TOJBMETHOD381 —— 触发区判定（与 begin 返回值完全同步）----
 static IMP g_orig381 = NULL;
 
 static BOOL tgk_method381(id self, SEL _cmd) {
     BOOL r = YES;
     if (g_orig381) r = ((BOOL(*)(id,SEL))g_orig381)(self, _cmd);
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
-        tgk_arcBandLog([NSString stringWithFormat:@"[m381] %d", r ? 1 : 0]);
+        int cur = r ? 1 : 0;
+        if (cur != g_m381Last) {
+            g_m381Last = cur;
+            tgk_arcBandLog([NSString stringWithFormat:@"[m381] %d", cur]);
+        }
     }
     return r;
 }
@@ -1216,6 +1246,7 @@ static IMP g_orig182 = NULL;
 
 static void tgk_method182(id self, SEL _cmd, CGPoint p) {
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_bandFlagTouch();              // 手势仍在推进：窗口续命
         int mode = tgk_bandMapMode();
         CGPoint np = p;
         if (mode == 1) {
@@ -1286,7 +1317,7 @@ static void tgk_installArcBand(void) {
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.0 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@",
+        @"[install] v1.8.1 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
