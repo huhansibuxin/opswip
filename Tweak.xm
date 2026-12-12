@@ -1273,7 +1273,7 @@ static void tgk_installArcBand(void) {
 
     SEL selPrev = @selector(canBePreventedByGestureRecognizer:);
     Method mPrev = class_getInstanceMethod(c, selPrev);
-    if (mPrev) g_origCanPrevented = method_setImplementation(mPrev, (IMP)tgk_canBePreventedBy);
+    if (mPrev) g_origCanBePrevented = method_setImplementation(mPrev, (IMP)tgk_canBePreventedBy);
 
     SEL selReset = @selector(reset);
     Method mReset = class_getInstanceMethod(c, selReset);
