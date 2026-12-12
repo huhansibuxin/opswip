@@ -197,64 +197,6 @@
 			<key>PostNotification</key>
 			<string>com.boss.trollgesturekiller-updated</string>
 		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>弧手势触发增强（下缘延伸带）</string>
-			<key>footerText</key>
-			<string>扩大 TrollOpen 弧手势的触发区：在屏幕最下缘、从左右两个半圆朝屏幕中间各多出一段横向触发带。开启后，手指落在这段带子里 TrollOpen 也会识别成弧手势、正常弹出菜单，不再因为「不在原生弧形区域」而没反应。只在屏幕底边这一条生效，不会往上加高、不挡 App 顶部标签栏，也不影响系统上滑手势和其它触摸。延伸长度=朝屏幕中间多出的横向距离(pt)；贴底高度=从屏幕底边往上覆盖的高度(pt)。改完立即生效。</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>启用弧手势下缘延伸</string>
-			<key>key</key>
-			<string>arcBandEnabled</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.boss.trollgesturekiller</string>
-			<key>PostNotification</key>
-			<string>com.boss.trollgesturekiller-updated</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>label</key>
-			<string>延伸长度 (pt)</string>
-			<key>key</key>
-			<string>arcBandLength</string>
-			<key>placeholder</key>
-			<string>80</string>
-			<key>default</key>
-			<string>80</string>
-			<key>keyboardType</key>
-			<integer>8</integer>
-			<key>defaults</key>
-			<string>com.boss.trollgesturekiller</string>
-			<key>PostNotification</key>
-			<string>com.boss.trollgesturekiller-updated</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSEditTextCell</string>
-			<key>label</key>
-			<string>贴底高度 (pt)</string>
-			<key>key</key>
-			<string>arcBandHeight</string>
-			<key>placeholder</key>
-			<string>44</string>
-			<key>default</key>
-			<string>44</string>
-			<key>keyboardType</key>
-			<integer>8</integer>
-			<key>defaults</key>
-			<string>com.boss.trollgesturekiller</string>
-			<key>PostNotification</key>
-			<string>com.boss.trollgesturekiller-updated</string>
-		</dict>
 	</array>
 	<key>title</key>
 	<string>TrollGestureKiller</string>
