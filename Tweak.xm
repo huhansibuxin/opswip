@@ -1119,16 +1119,31 @@ static void tgk_bandFlagTouch(void) {
 static int  g_m381Last = -1;
 static char g_prevPreventName[96] = {0};
 
-// 该侧弧「朝屏幕中间」的那一端点（沿弧半径的落点）
-//   角度取 Open 自身 arcMenuStartAngle（默认 174）；左弧按 180-θ 镜像。
-static CGPoint tgk_arcBandAnchor(BOOL left) {
+// 该侧弧锚点角：朝屏幕中间的那一端。角度取 Open 自身 arcMenuStartAngle（默认 174）；
+// 左弧按 180-θ 镜像。
+static double tgk_sideAnchorAngle(BOOL left) {
+    double start = tgk_prefDouble(kOpenPrefsDomain, @"arcMenuStartAngle", 174.0);
+    if (start <= 0.0 || start >= 360.0) start = 174.0;
+    return left ? (180.0 - start) : start;
+}
+
+// 把带内触点映射成「弧上合法点」，并保留横向位移分量。
+// 关键：必须让点随手指动起来 —— 若一直返回同一个固定点，手势的 translation 恒为 0，
+// Open 会认为「没在滑」，照样不弹菜单。故按横向进度沿弧挪最多 28°。
+static CGPoint g_bandStartPt = {0, 0};
+
+static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
     CGRect b = tgk_screenBounds();
-    double radius = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
-    double offX   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
-    double offY   = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
-    double start  = tgk_prefDouble(kOpenPrefsDomain, @"arcMenuStartAngle", 174.0);
+    double radius  = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
+    double offX    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetX", 3.0);
+    double offY    = tgk_prefDouble(kOpenPrefsDomain, @"arcOffsetY", 9.0);
+    double bandLen = tgk_prefDouble(kDefaultsDomain, kArcBandLengthKey, 80.0);
     if (radius < 10.0) radius = 65.0;
-    double ang = left ? (180.0 - start) : start;
+    if (bandLen < 20.0) bandLen = 80.0;
+    double t = fabs(raw.x - g_bandStartPt.x) / bandLen;
+    if (t > 1.0) t = 1.0;
+    double amp = t * 28.0;                       // 最多沿弧挪 28°（区间 90° 内留足余量）
+    double ang = tgk_sideAnchorAngle(left) + (left ? -amp : amp);
     double rad = ang * 3.14159265358979323846 / 180.0;
     CGFloat cx = (CGFloat)(left ? (offX + radius) : (b.size.width - offX - radius));
     CGFloat cy = (CGFloat)(b.size.height - offY - radius);
@@ -1165,6 +1180,7 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     if (hitL || hitR) {
         g_bandSide = hitL ? 1 : 2;
         g_bandTime = CFAbsoluteTimeGetCurrent();
+        g_bandStartPt = p;                // 记录起点：映射要按横向位移跟随
         g_m381Last = -1;
         g_prevPreventName[0] = '\0';      // 新手势：降噪基线重置
         tgk_arcBandLog([NSString stringWithFormat:
@@ -1241,6 +1257,49 @@ static BOOL tgk_method381(id self, SEL _cmd) {
     return r;
 }
 
+// ---- hook 6b（v1.8.2 核心候选）：- (CGPoint)locationInView:(UIView *)view ----
+// 041 自己没实现 locationInView:（继承 UIGestureRecognizer）。
+// 直接 method_setImplementation 会连基类一起改 => 用 class_addMethod 在 041 上建 override。
+// Open 的 target 弹菜单时取的触点十有八九来自这里，所以把带内点换成一个弧上合法点。
+static IMP g_origLocation = NULL;
+
+static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
+    CGPoint p = CGPointMake(-1, -1);
+    if (g_origLocation && self) {
+        p = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);
+    }
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive() && tgk_bandMapMode() != 0) {
+        CGPoint np = tgk_mapBandPoint(p, g_bandSide != 2);
+        tgk_arcBandLog([NSString stringWithFormat:
+            @"[loc] from=(%.1f,%.1f) to=(%.1f,%.1f)", p.x, p.y, np.x, np.y]);
+        tgk_bandFlagTouch();
+        return np;
+    }
+    return p;
+}
+
+// ---- hook 6c：- (void)setState:(long long)s —— 状态机取证（0=Possible 1=Began 2=Changed 3=Ended 4=Cancelled 5=Failed）----
+static IMP g_origSetState = NULL;
+
+static void tgk_setState(id self, SEL _cmd, long long st) {
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog([NSString stringWithFormat:@"[state] -> %lld", st]);
+        tgk_bandFlagTouch();
+    }
+    if (g_origSetState) ((void(*)(id,SEL,long long))g_origSetState)(self, _cmd, st);
+}
+
+// ---- hook 6d：- (void)touchesCancelled:(id)withEvent: —— 被谁取消的直接证据 ----
+static IMP g_origTouchesCancelled = NULL;
+
+static void tgk_touchesCancelled(id self, SEL _cmd, id touches, id event) {
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        tgk_arcBandLog(@"[cancel] touchesCancelled");
+        tgk_bandFlagTouch();
+    }
+    if (g_origTouchesCancelled) ((void(*)(id,SEL,id,id))g_origTouchesCancelled)(self, _cmd, touches, event);
+}
+
 // ---- hook 6：- (void)TOJBMETHOD182:(CGPoint)p —— 延伸带手势时映射坐标后转发 ----
 static IMP g_orig182 = NULL;
 
@@ -1250,7 +1309,7 @@ static void tgk_method182(id self, SEL _cmd, CGPoint p) {
         int mode = tgk_bandMapMode();
         CGPoint np = p;
         if (mode == 1) {
-            np = tgk_arcBandAnchor(g_bandSide == 1);
+            np = tgk_mapBandPoint(p, g_bandSide == 1);
         } else if (mode == 2) {
             CGRect b = tgk_screenBounds();
             double radius = tgk_prefDouble(kOpenPrefsDomain, @"arcRadius", 65.0);
@@ -1314,14 +1373,55 @@ static void tgk_installArcBand(void) {
     Method m381 = class_getInstanceMethod(c, sel381);
     if (m381) g_orig381 = method_setImplementation(m381, (IMP)tgk_method381);
 
+    // v1.8.2：locationInView:（核心候选）+ 状态机/取消取证
+    // 基类方法一律走 addMethod，避免把 UIGestureRecognizer 全局改掉。
+    BOOL locOK = NO, stateOK = NO, cancelOK = NO;
+
+    SEL selLoc = @selector(locationInView:);
+    Method mLoc = class_getInstanceMethod(c, selLoc);
+    if (mLoc) {
+        IMP o = method_getImplementation(mLoc);
+        if (class_addMethod(c, selLoc, (IMP)tgk_locationInView, method_getTypeEncoding(mLoc))) {
+            g_origLocation = o;
+        } else {
+            g_origLocation = method_setImplementation(mLoc, (IMP)tgk_locationInView);
+        }
+        locOK = (g_origLocation != NULL);
+    }
+
+    SEL selState = NSSelectorFromString(@"setState:");
+    Method mState = class_getInstanceMethod(c, selState);
+    if (mState) {
+        IMP o = method_getImplementation(mState);
+        if (class_addMethod(c, selState, (IMP)tgk_setState, method_getTypeEncoding(mState))) {
+            g_origSetState = o;
+        } else {
+            g_origSetState = method_setImplementation(mState, (IMP)tgk_setState);
+        }
+        stateOK = (g_origSetState != NULL);
+    }
+
+    SEL selCanc = @selector(touchesCancelled:withEvent:);
+    Method mCanc = class_getInstanceMethod(c, selCanc);
+    if (mCanc) {
+        IMP o = method_getImplementation(mCanc);
+        if (class_addMethod(c, selCanc, (IMP)tgk_touchesCancelled, method_getTypeEncoding(mCanc))) {
+            g_origTouchesCancelled = o;
+        } else {
+            g_origTouchesCancelled = method_setImplementation(mCanc, (IMP)tgk_touchesCancelled);
+        }
+        cancelOK = (g_origTouchesCancelled != NULL);
+    }
+
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.1 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@",
+        @"[install] v1.8.2 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
         m182 ? @"hook" : @"miss", shared ? 1 : 0, tgk_bandMapMode(),
         mBegin ? @"hook" : @"miss", mPrev ? @"hook" : @"miss",
-        mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss"]);
+        mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss",
+        locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss"]);
 }
