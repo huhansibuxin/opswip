@@ -26,6 +26,11 @@
 // 截图 provider hook 装配（定义在文件末尾）：长截图红点主逻辑
 static void tgk_armCaptureHooks(void);
 
+// v1.5.0-probe：ARC 触发区几何判定探针装配（定义在文件末尾，仅诊断版编入）
+#if !TGK_NO_LOG
+static void tgk_installArcProbe(void);
+#endif
+
 // v1.0.70：缩小按钮改道原版旧动画（定义在 %hook 块之后，此处前向声明）
 static void tgk_installShrinkBridge(void);
 
@@ -590,6 +595,17 @@ static void tgk_settingsChangedCallback(CFNotificationCenterRef center, void *ob
                        dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{ tgk_installSplitHooks(); });
+
+#if !TGK_NO_LOG
+        // v1.5.0-probe：ARC 触发区几何判定探针，只加日志不改行为。
+        // 等 TrollOpen 类注册完再扫；多次重试，装好即 return。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ tgk_installArcProbe(); });
+#endif
     });
 }
 
@@ -936,3 +952,191 @@ static void tgk_armCaptureHooks(void) {
         if (ready) g_capHooked = YES;
     } @catch (NSException *e) {}
 }
+
+// ====================================================================
+// v1.5.0-probe：ARC 触发区几何判定探针（只加日志，不改任何返回值/行为）
+// --------------------------------------------------------------------
+// 目标：定位「触点是否落在左下/右下扇形触发区」的真实判定出口。
+// 静态反汇编无法可靠锁定（arm64e + 指针认证 + 类名混淆），改用运行期探针：
+// 扫描 TOJB* 类，给所有候选判定 selector 挂钩，记录 触点坐标 / 原始返回值 /
+// 类名 / 调用序号。老板在盲区与正常区各滑一次，日志直接告诉我们哪个方法拒绝。
+//
+// 探针必须放在所有过滤之前（血泪教训：放过滤后「日志为空」无法归因）。
+// 日志串一律 ASCII（CI 预处理会丢中文格式串）。
+// 只 hook TOJB* 类 ⇒ SpringBoard 其它视图零调用，不碰 UIView 基类。
+// ====================================================================
+#if !TGK_NO_LOG
+
+static NSString *const kArcProbePath = @"/var/mobile/Documents/TGK_arc_probe.log";
+static NSString *g_arcProbeLogPath = nil;
+static int g_arcProbeInstalled = 0;
+
+typedef struct {
+    Class cls;
+    SEL  sel;
+    IMP  orig;
+    int  kind;   // 0=pointInside 1=shouldBegin 2=shouldReceiveTouch 3=METHOD092 4=METHOD040
+} TGKArcProbeHook;
+
+#define TGK_ARC_PROBE_MAX 256
+static TGKArcProbeHook g_arcHooks[TGK_ARC_PROBE_MAX];
+static int g_arcHookCount = 0;
+static int g_arcProbeLines = 0;
+#define TGK_ARC_PROBE_LINE_CAP 200
+
+static void tgk_arcLog(NSString *line) {
+    if (g_arcProbeLines++ >= TGK_ARC_PROBE_LINE_CAP) return;   // 硬上限，防刷屏
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (!g_arcProbeLogPath) {
+            if (![fm fileExistsAtPath:kArcProbePath]) [[NSData data] writeToFile:kArcProbePath atomically:NO];
+            g_arcProbeLogPath = [fm isWritableFileAtPath:kArcProbePath] ? kArcProbePath : nil;
+        }
+        if (!g_arcProbeLogPath) return;
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:g_arcProbeLogPath];
+        if (!fh) return;
+        [fh seekToEndOfFile];
+        [fh writeData:[[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding]];
+        [fh closeFile];
+    } @catch (NSException *e) {}
+}
+
+// 沿类链找已挂钩的 (cls, sel) 原始实现
+static IMP tgk_arcOrig(Class c, SEL sel) {
+    for (Class k = c; k; k = class_getSuperclass(k)) {
+        for (int i = 0; i < g_arcHookCount; i++) {
+            if (g_arcHooks[i].cls == k && g_arcHooks[i].sel == sel) return g_arcHooks[i].orig;
+        }
+    }
+    return NULL;
+}
+
+static NSString *tgk_arcScreen(void) {
+    CGRect b = [UIScreen mainScreen].bounds;
+    return [NSString stringWithFormat:@"%.0fx%.0f", b.size.width, b.size.height];
+}
+
+// kind 0: - (BOOL)pointInside:(CGPoint)pt withEvent:(UIEvent *)ev
+static BOOL tgk_arc_pointInside(id self, SEL _cmd, CGPoint pt, id ev) {
+    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
+    if (!orig) return YES;   // 理论不可达；绝不回调 self（会递归进本 hook）
+    BOOL r = ((BOOL(*)(id,SEL,CGPoint,id))orig)(self, _cmd, pt, ev);
+    tgk_arcLog([NSString stringWithFormat:
+        @"[arc-pi] %s pt=(%.1f,%.1f) ret=%d scr=%@",
+        class_getName(object_getClass(self)), pt.x, pt.y, r, tgk_arcScreen()]);
+    return r;
+}
+
+// kind 1: - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gr
+static BOOL tgk_arc_shouldBegin(id self, SEL _cmd, id gr) {
+    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
+    BOOL r = orig ? ((BOOL(*)(id,SEL,id))orig)(self, _cmd, gr) : YES;
+    CGPoint loc = { -1, -1 };
+    @try { loc = [(UIGestureRecognizer *)gr locationInView:nil]; } @catch (NSException *e) {}
+    tgk_arcLog([NSString stringWithFormat:
+        @"[arc-begin] %s gr=%s loc=(%.1f,%.1f) ret=%d scr=%@",
+        class_getName(object_getClass(self)), class_getName(object_getClass(gr)),
+        loc.x, loc.y, r, tgk_arcScreen()]);
+    return r;
+}
+
+// kind 2: - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch
+static BOOL tgk_arc_shouldReceive(id self, SEL _cmd, id gr, id touch) {
+    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
+    BOOL r = orig ? ((BOOL(*)(id,SEL,id,id))orig)(self, _cmd, gr, touch) : YES;
+    CGPoint loc = { -1, -1 };
+    @try { loc = [(UITouch *)touch locationInView:nil]; } @catch (NSException *e) {}
+    tgk_arcLog([NSString stringWithFormat:
+        @"[arc-recv] %s gr=%s loc=(%.1f,%.1f) ret=%d scr=%@",
+        class_getName(object_getClass(self)), class_getName(object_getClass(gr)),
+        loc.x, loc.y, r, tgk_arcScreen()]);
+    return r;
+}
+
+// kind 3: - (double)TOJBMETHOD092:(CGRect)rect edgeSide:(NSInteger)side
+static double tgk_arc_method092(id self, SEL _cmd, CGRect rect, NSInteger side) {
+    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
+    double r = orig ? ((double(*)(id,SEL,CGRect,NSInteger))orig)(self, _cmd, rect, side) : 0.0;
+    tgk_arcLog([NSString stringWithFormat:
+        @"[arc-m092] %s rect=(%.1f,%.1f,%.1f,%.1f) side=%ld ret=%.3f scr=%@",
+        class_getName(object_getClass(self)), rect.origin.x, rect.origin.y,
+        rect.size.width, rect.size.height, (long)side, r, tgk_arcScreen()]);
+    return r;
+}
+
+// kind 4: - (NSUInteger)TOJBMETHOD040:(CGPoint)pt inRect:(CGRect)rect
+static NSUInteger tgk_arc_method040(id self, SEL _cmd, CGPoint pt, CGRect rect) {
+    IMP orig = tgk_arcOrig(object_getClass(self), _cmd);
+    NSUInteger r = orig ? ((NSUInteger(*)(id,SEL,CGPoint,CGRect))orig)(self, _cmd, pt, rect) : 0;
+    tgk_arcLog([NSString stringWithFormat:
+        @"[arc-m040] %s pt=(%.1f,%.1f) rect=(%.1f,%.1f,%.1f,%.1f) ret=%lu scr=%@",
+        class_getName(object_getClass(self)), pt.x, pt.y,
+        rect.origin.x, rect.origin.y, rect.size.width, rect.size.height,
+        (unsigned long)r, tgk_arcScreen()]);
+    return r;
+}
+
+static void tgk_installArcProbe(void) {
+    if (g_arcProbeInstalled) return;
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)calloc((size_t)n, sizeof(Class));
+    if (!list) return;
+    n = objc_getClassList(list, n);
+
+    SEL pi   = @selector(pointInside:withEvent:);
+    SEL sb   = @selector(gestureRecognizerShouldBegin:);
+    SEL srt  = @selector(gestureRecognizer:shouldReceiveTouch:);
+    SEL m092 = NSSelectorFromString(@"TOJBMETHOD092:edgeSide:");
+    SEL m040 = NSSelectorFromString(@"TOJBMETHOD040:inRect:");
+    int installed = 0;
+
+    for (int i = 0; i < n && g_arcHookCount < TGK_ARC_PROBE_MAX; i++) {
+        Class c = list[i];
+        const char *nm = class_getName(c);
+        if (!nm || strncmp(nm, "TOJB", 4) != 0) continue;
+
+        // 每种 selector 都试挂；分层挂钩，绝不动 UIView 基类
+        struct { SEL sel; int kind; IMP fn; } probes[] = {
+            { pi,   0, (IMP)tgk_arc_pointInside },
+            { sb,   1, (IMP)tgk_arc_shouldBegin },
+            { srt,  2, (IMP)tgk_arc_shouldReceive },
+            { m092, 3, (IMP)tgk_arc_method092 },
+            { m040, 4, (IMP)tgk_arc_method040 },
+        };
+        for (int p = 0; p < 5; p++) {
+            SEL sel = probes[p].sel;
+            Method m = class_getInstanceMethod(c, sel);
+            if (!m) continue;
+            const char *enc = method_getTypeEncoding(m);
+            IMP fn = probes[p].fn;
+            if (!fn) continue;
+            IMP orig = NULL;
+            if (class_addMethod(c, sel, fn, enc)) {
+                Class sup = class_getSuperclass(c);
+                Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+                orig = sm ? method_getImplementation(sm) : NULL;
+            } else {
+                Class sup = class_getSuperclass(c);
+                Method sm = sup ? class_getInstanceMethod(sup, sel) : NULL;
+                if (!sm || method_getImplementation(m) == method_getImplementation(sm)) continue;
+                orig = method_setImplementation(m, fn);
+            }
+            if (!orig) continue;
+            g_arcHooks[g_arcHookCount].cls = c;
+            g_arcHooks[g_arcHookCount].sel = sel;
+            g_arcHooks[g_arcHookCount].orig = orig;
+            g_arcHooks[g_arcHookCount].kind = probes[p].kind;
+            g_arcHookCount++;
+            installed++;
+        }
+    }
+    free(list);
+    if (installed > 0) {
+        g_arcProbeInstalled = 1;
+        tgk_arcLog([NSString stringWithFormat:@"[arc-probe] installed=%d screen=%@", installed, tgk_arcScreen()]);
+    } else {
+        tgk_arcLog(@"[arc-probe] installed=0 (no TOJB candidate)");
+    }
+}
+#endif
