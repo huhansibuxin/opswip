@@ -1086,6 +1086,33 @@ static BOOL tgk_inBottomBand(CGPoint p, TGKArcGeom g, CGRect b) {
     return (p.x >= cx - g.bandLen);
 }
 
+// ---- v1.8.5 核心：在 UITouch 层统一改写坐标 ----
+// 实测 v1.8.4：TOJBMETHOD081 就是动作入口（1297 次调用），它内部走 func_5cd40 取坐标，
+// 该函数不经过 -[UIGestureRecognizer locationInView:]（hook 计数为 0），最终仍落回 UITouch。
+// 所以唯一能覆盖「所有判定」的注入点是 UITouch 自己。
+// 当年 A 方法被判"无效"其实是映射把轨迹压成单点（translation=0），不是 hook 不生效。
+static IMP g_origTouchLoc = NULL;
+
+static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left);   // 前向声明（定义在后面）
+
+static CGPoint tgk_touchLocationInView(id self, SEL _cmd, UIView *view) {
+    if (!g_origTouchLoc) return CGPointMake(-1, -1);
+    if (g_bandSide == 0 || !tgk_bandFlagActive()) {
+        return ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(self, _cmd, view);   // 非带内：零干预
+    }
+    CGPoint win = ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(self, _cmd, nil); // 先拿窗口坐标
+    CGPoint np = tgk_mapBandPoint(win, g_bandSide == 1);
+    tgk_bandFlagTouch();
+    if (view == nil) return np;
+    return [(UIView *)view convertPoint:np fromView:nil];
+}
+
+static CGPoint tgk_touchRawLocation(UITouch *touch) {
+    if (!touch) return CGPointMake(-1, -1);
+    if (g_origTouchLoc) return ((CGPoint(*)(id,SEL,id))g_origTouchLoc)(touch, @selector(locationInView:), nil);
+    return [touch locationInView:nil];
+}
+
 static BOOL tgk_arcBandEnabled(void) {
     return tgk_prefBool(kDefaultsDomain, kArcBandEnabledKey, YES);
 }
@@ -1165,7 +1192,7 @@ static CGPoint tgk_mapBandPoint(CGPoint raw, BOOL left) {
 
 // 映射模式：0=不映射 1=固定到该侧弧内侧端点 2=保持方向、半径钳到弧上
 static int tgk_bandMapMode(void) {
-    return (int)tgk_prefDouble(kDefaultsDomain, @"arcBandMapMode", 1.0);
+    return (int)tgk_prefDouble(kDefaultsDomain, @"arcBandMapMode", 0.0);  // v1.8.5 起默认关：坐标改在 UITouch 层
 }
 
 // ---- hook 1：- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gr shouldReceiveTouch:(UITouch *)touch ----
@@ -1182,7 +1209,8 @@ static BOOL tgk_shouldReceiveTouch(id self, SEL _cmd, id gr, UITouch *touch) {
     if (!bandOn) return NO;               // 开关关闭：完全走原生
 
     CGPoint p = CGPointMake(-1, -1);
-    @try { p = [touch locationInView:nil]; } @catch (NSException *e) {}
+    // 必须取「未经我们映射」的原始坐标，否则会拿映射点去判带内，永远判不中
+    @try { p = tgk_touchRawLocation(touch); } @catch (NSException *e) {}
     if (p.x < 0 || p.y < 0) return NO;
 
     CGRect b = tgk_screenBounds();
@@ -1261,9 +1289,10 @@ static void tgk_reset(id self, SEL _cmd) {
 }
 
 // ---- hook 5：- (BOOL)TOJBMETHOD381 —— 触发区判定 ----
-// v1.8.3 实测：带内手势 [m381] 恒为 0，此后 [state] 1/2/3 走完但目标 target
-// 一次都没取过位置（[loc] 零调用）。=> 381 是 target 干活前的前置闸。
-// v1.8.4：带内手势期间强制返回 YES，让 target 真正进入处理流程。
+// v1.8.4 实测：带内手势 [m381] 恒为 0；且 081（动作入口）在带内被调 1297 次，
+// 说明 target 确实在跑，只是判定为「不在区内」。
+// v1.8.5：不再强制 YES —— 坐标已在 UITouch 层换成弧内点，此判定应自然翻成 1。
+// 保留日志用来验证映射是否真的被它读到。
 static IMP g_orig381 = NULL;
 
 static BOOL tgk_method381(id self, SEL _cmd) {
@@ -1273,10 +1302,9 @@ static BOOL tgk_method381(id self, SEL _cmd) {
         int cur = r ? 1 : 0;
         if (cur != g_m381Last) {
             g_m381Last = cur;
-            tgk_arcBandLog([NSString stringWithFormat:@"[m381] orig=%d -> YES", cur]);
+            tgk_arcBandLog([NSString stringWithFormat:@"[m381] %d", cur]);
         }
         tgk_bandFlagTouch();
-        return YES;
     }
     return r;
 }
@@ -1295,10 +1323,9 @@ static void tgk_method081(id self, SEL _cmd, id arg) {
     if (g_orig081) ((void(*)(id,SEL,id))g_orig081)(self, _cmd, arg);
 }
 
-// ---- hook 6b（v1.8.2 核心候选）：- (CGPoint)locationInView:(UIView *)view ----
-// 041 自己没实现 locationInView:（继承 UIGestureRecognizer）。
-// 直接 method_setImplementation 会连基类一起改 => 用 class_addMethod 在 041 上建 override。
-// Open 的 target 弹菜单时取的触点十有八九来自这里，所以把带内点换成一个弧上合法点。
+// ---- hook 6b：- (CGPoint)locationInView:(UIView *)view ----
+// v1.8.5 起这里只做「是否被调用」的取证，不再改写坐标 ——
+// 坐标统一在 UITouch 层映射，避免双重映射把轨迹算歪。
 static IMP g_origLocation = NULL;
 
 static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
@@ -1306,14 +1333,11 @@ static CGPoint tgk_locationInView(id self, SEL _cmd, UIView *view) {
     if (g_origLocation && self) {
         p = ((CGPoint(*)(id,SEL,id))g_origLocation)(self, _cmd, view);
     }
-    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive() && tgk_bandMapMode() != 0) {
-        CGPoint np = tgk_mapBandPoint(p, g_bandSide != 2);
-        if ((g_locLogCnt++ & 3) == 0) {
-            tgk_arcBandLog([NSString stringWithFormat:
-                @"[loc] from=(%.1f,%.1f) to=(%.1f,%.1f)", p.x, p.y, np.x, np.y]);
+    if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
+        if ((g_locLogCnt++ & 15) == 0) {
+            tgk_arcBandLog([NSString stringWithFormat:@"[loc] (%.1f,%.1f)", p.x, p.y]);
         }
         tgk_bandFlagTouch();
-        return np;
     }
     return p;
 }
@@ -1347,6 +1371,10 @@ static void tgk_method182(id self, SEL _cmd, CGPoint p) {
     if (tgk_isArcRecognizer(self) && tgk_bandFlagActive()) {
         tgk_bandFlagTouch();              // 手势仍在推进：窗口续命
         int mode = tgk_bandMapMode();
+        if (mode == 0) {                  // 不做二次映射：UITouch 层已处理
+            if (g_orig182) ((void(*)(id,SEL,CGPoint))g_orig182)(self, _cmd, p);
+            return;
+        }
         CGPoint np = p;
         if (mode == 1) {
             np = tgk_mapBandPoint(p, g_bandSide == 1);
@@ -1455,15 +1483,25 @@ static void tgk_installArcBand(void) {
         cancelOK = (g_origTouchesCancelled != NULL);
     }
 
-    // v1.8.4：081（疑为动作入口）
+    // v1.8.4：081（动作入口）
     SEL sel081 = NSSelectorFromString(@"TOJBMETHOD081:");
     Method m081 = class_getInstanceMethod(c, sel081);
     if (m081) g_orig081 = method_setImplementation(m081, (IMP)tgk_method081);
 
+    // v1.8.5 核心：UITouch 坐标层注入（全局一次性，只在带内手势期间改写）
+    BOOL touchOK = NO;
+    Class tc = objc_getClass("UITouch");
+    SEL selTL = @selector(locationInView:);
+    Method mTL = tc ? class_getInstanceMethod(tc, selTL) : NULL;
+    if (mTL) {
+        g_origTouchLoc = method_setImplementation(mTL, (IMP)tgk_touchLocationInView);
+        touchOK = (g_origTouchLoc != NULL);
+    }
+
     g_arcBandInstalled = 1;
     CGRect b = tgk_screenBounds();
     tgk_arcBandLog([NSString stringWithFormat:
-        @"[install] v1.8.4 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@",
+        @"[install] v1.8.5 scr=%.0fx%.0f enabled=%d len=%.0f h=%.0f radius=%.0f off=(%.0f,%.0f) p182=%@ shared=%d map=%d begin=%@ prev=%@ reset=%@ m381=%@ loc=%@ state=%@ cancel=%@ m081=%@ touch=%@",
         b.size.width, b.size.height, tgk_arcBandEnabled() ? 1 : 0,
         tgk_arcGeomForSide(YES).bandLen, tgk_arcGeomForSide(YES).bandH,
         tgk_arcGeomForSide(YES).radius, tgk_arcGeomForSide(YES).offX, tgk_arcGeomForSide(YES).offY,
@@ -1471,5 +1509,5 @@ static void tgk_installArcBand(void) {
         mBegin ? @"hook" : @"miss", mPrev ? @"hook" : @"miss",
         mReset ? @"hook" : @"miss", m381 ? @"hook" : @"miss",
         locOK ? @"hook" : @"miss", stateOK ? @"hook" : @"miss", cancelOK ? @"hook" : @"miss",
-        m081 ? @"hook" : @"miss"]);
+        m081 ? @"hook" : @"miss", touchOK ? @"hook" : @"miss"]);
 }
